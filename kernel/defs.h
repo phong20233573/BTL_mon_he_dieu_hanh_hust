@@ -65,6 +65,10 @@ void rmap_mark_allocated(uint64 pa);
 int rmap_register(uint64 pa, pagetable_t pt, uint64 va);
 int rmap_lookup(uint64 pa, pagetable_t *pt, uint64 *va);
 void rmap_pin(uint64 pa);
+int rmap_reserve_victim(uint64 *pa, pagetable_t *pt, uint64 *va);
+void rmap_release_victim(uint64 pa);
+int rmap_temporarily_pin(uint64 pa);
+void rmap_unpin(uint64 pa);
 void rmap_unregister(uint64 pa);
 
 uint64 select_victim_frame(void);

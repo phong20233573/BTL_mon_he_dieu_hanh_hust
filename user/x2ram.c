@@ -3,7 +3,7 @@
 #include "user/user.h"
 
 #define PGSIZE 4096
-#define TEST_SIZE (40 * 1024 * 1024)
+#define TEST_SIZE (80 * 1024 * 1024)
 #define WORDS_PER_PAGE (PGSIZE / sizeof(uint))
 
 static uint
@@ -26,7 +26,7 @@ main(void)
 
   memory = (volatile uint *)sbrk(TEST_SIZE);
   if ((char *)memory == (char *)-1) {
-    printf("x2ram: allocation of 40 MiB failed\n");
+    printf("x2ram: allocation of 80 MiB failed\n");
     exit(1);
   }
 
@@ -55,6 +55,6 @@ main(void)
     exit(1);
   }
 
-  printf("x2ram: PASS - 40 MiB verified with no swap-out\n");
+  printf("x2ram: PASS - 80 MiB verified with no swap-out\n");
   exit(0);
 }

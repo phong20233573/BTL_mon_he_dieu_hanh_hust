@@ -373,13 +373,22 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       continue; // physical page hasn't been allocated
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if ((mem = user_kalloc()) == 0)
+    if ((flags & PTE_U) && rmap_temporarily_pin(pa) < 0)
       goto err;
+    if ((mem = user_kalloc()) == 0) {
+      if (flags & PTE_U)
+        rmap_unpin(pa);
+      goto err;
+    }
     memmove(mem, (char *)pa, PGSIZE);
     if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
       kfree(mem);
+      if (flags & PTE_U)
+        rmap_unpin(pa);
       goto err;
     }
+    if (flags & PTE_U)
+      rmap_unpin(pa);
   }
   return 0;
 
@@ -529,27 +538,31 @@ swap_evict_one(void)
   uint flags;
   int slot;
 
-  pa = select_victim_frame();
-  if (pa == 0 || rmap_lookup(pa, &pagetable, &va) < 0) {
+  if (rmap_reserve_victim(&pa, &pagetable, &va) < 0) {
     return -1;
   }
 
   pte = walk(pagetable, va, 0);
   if (pte == 0 || (*pte & PTE_V) == 0 || PTE2PA(*pte) != pa) {
+    rmap_release_victim(pa);
     return -1;
   }
 
   slot = swap_alloc();
   if (slot < 0) {
+    rmap_release_victim(pa);
     return -1;
   }
 
   flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);
   swap_out((uint)slot, (void *)pa);
+  if (swap_page_record((uint)slot, pagetable, va) < 0) {
+    swap_free((uint)slot);
+    rmap_release_victim(pa);
+    return -1;
+  }
   *pte = PTE_MAKE_SWAP((uint)slot, flags);
   sfence_vma();
-  if (swap_page_record((uint)slot, pagetable, va) < 0)
-    panic("swap_evict_one: metadata");
   kfree((void *)pa);
   return 0;
 }

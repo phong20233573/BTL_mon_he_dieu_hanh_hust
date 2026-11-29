@@ -257,6 +257,82 @@ select_victim_frame(void)
 
   return victim;
 } //select_victim_frame: chọn một frame vật lý để thay thế theo thuật toán FIFO. Duyệt qua mảng rmap, tìm frame hợp lệ, không bị pinned và có bảng trang. Chọn frame có load_time nhỏ nhất (cũ nhất) làm nạn nhân. Trả về địa chỉ vật lý của frame nạn nhân, hoặc 0 nếu không tìm thấy.
+
+int
+rmap_reserve_victim(uint64 *pa, pagetable_t *pt, uint64 *va)
+{
+  int victim = -1;
+  uint64 oldest = (uint64)-1;
+
+  if (pa == 0 || pt == 0 || va == 0)
+    return -1;
+
+  acquire(&rmap_lock);
+  for (int i = 0; i < NFRAMES; i++) {
+    if (rmap[i].valid && !rmap[i].pinned && rmap[i].pagetable != 0 &&
+        rmap[i].load_time < oldest) {
+      oldest = rmap[i].load_time;
+      victim = i;
+    }
+  }
+
+  if (victim >= 0) {
+    rmap[victim].pinned = 1;
+    *pa = KERNBASE + (uint64)victim * PGSIZE;
+    *pt = rmap[victim].pagetable;
+    *va = rmap[victim].va;
+  }
+  release(&rmap_lock);
+
+  return victim < 0 ? -1 : 0;
+}
+
+void
+rmap_release_victim(uint64 pa)
+{
+  int idx = rmap_index(pa);
+
+  if (idx < 0)
+    return;
+
+  acquire(&rmap_lock);
+  if (rmap[idx].valid && rmap[idx].pagetable != 0)
+    rmap[idx].pinned = 0;
+  release(&rmap_lock);
+}
+
+int
+rmap_temporarily_pin(uint64 pa)
+{
+  int idx = rmap_index(pa);
+
+  if (idx < 0)
+    return -1;
+
+  acquire(&rmap_lock);
+  if (!rmap[idx].valid || rmap[idx].pinned || rmap[idx].pagetable == 0) {
+    release(&rmap_lock);
+    return -1;
+  }
+  rmap[idx].pinned = 1;
+  release(&rmap_lock);
+  return 0;
+}
+
+void
+rmap_unpin(uint64 pa)
+{
+  int idx = rmap_index(pa);
+
+  if (idx < 0)
+    return;
+
+  acquire(&rmap_lock);
+  if (rmap[idx].valid && rmap[idx].pagetable != 0)
+    rmap[idx].pinned = 0;
+  release(&rmap_lock);
+}
+
 int
 rmap_count_pt(pagetable_t pt)
 {
