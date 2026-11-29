@@ -203,7 +203,7 @@ void            plic_complete(int);
 // virtio_disk.c
 void            virtio_disk_init(void);
 void            virtio_disk_rw(struct buf *, int);
-void		virtio_swap_rw(void *, uint, int);
+int             virtio_swap_rw(void *, uint, int);
 void            virtio_disk_intr(int);
 
 // Swap management
@@ -213,10 +213,13 @@ void            swap_init(void);
 int             swap_alloc(void);
 int             swap_alloc_emergency(void);
 void            swap_free(uint);
-void            swap_out(uint, void *, int, uint64);
-void            swap_in(uint, void *);
+int             swap_out(uint, void *, int, pagetable_t, uint64);
+int             swap_in(uint, void *, int, pagetable_t, uint64);
 void            swap_in_commit(uint);
 void            swap_in_abort(uint);
+int             swap_slot_matches(uint, int, pagetable_t, uint64);
+int             swap_slot_va_matches(uint, pagetable_t, uint64);
+void            swap_inject_fault(int, uint);
 int             swapout_one(void);
 int             swapout_one_for_swapin(void);
 

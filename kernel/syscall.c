@@ -106,6 +106,7 @@ extern uint64 sys_sync(void);
 extern uint64 sys_swap_policy(void);
 extern uint64 sys_swap_stats(void);
 extern uint64 sys_swap_dump(void);
+extern uint64 sys_swap_fault_inject(void);
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
@@ -135,6 +136,7 @@ static uint64 (*syscalls[])(void) = {
   [SYS_swap_policy] = sys_swap_policy,
   [SYS_swap_stats]  = sys_swap_stats,
   [SYS_swap_dump]   = sys_swap_dump,
+  [SYS_swap_fault_inject] = sys_swap_fault_inject,
   // clang-format on
 };
 

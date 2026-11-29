@@ -24,3 +24,4 @@
 #define SYS_swap_policy 23
 #define SYS_swap_stats  24
 #define SYS_swap_dump   25
+#define SYS_swap_fault_inject 26

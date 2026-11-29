@@ -25,10 +25,13 @@ enum swap_slot_state {
 static uchar swap_bitmap[SWAP_BITMAP_SIZE];
 static uchar swap_slot_state[SWAP_SLOTS];
 static int swap_slot_pid[SWAP_SLOTS];
+static pagetable_t swap_slot_pt[SWAP_SLOTS];
 static uint64 swap_slot_va[SWAP_SLOTS];
 
 // Lock protects bitmap operations
 static struct spinlock swap_lock;
+static uint swap_inject_write_fault;
+static uint swap_inject_read_fault;
 
 // Thống kê hoạt động Swap thực tế.
 static struct swap_stat swap_stats = {.current_policy = POLICY_FIFO,
@@ -68,12 +71,17 @@ swap_init(void)
   memset(swap_bitmap, 0, sizeof(swap_bitmap));
   memset(swap_slot_state, SLOT_FREE, sizeof(swap_slot_state));
   memset(swap_slot_pid, 0xff, sizeof(swap_slot_pid));
+  memset(swap_slot_pt, 0, sizeof(swap_slot_pt));
   memset(swap_slot_va, 0, sizeof(swap_slot_va));
 
   swap_stats.current_policy = POLICY_FIFO;
+  swap_inject_write_fault = 0;
+  swap_inject_read_fault = 0;
   swap_stats.page_faults = 0;
   swap_stats.swap_out_count = 0;
   swap_stats.swap_in_count = 0;
+  swap_stats.write_fault_count = 0;
+  swap_stats.read_fault_count = 0;
   swap_stats.used_slots = 0;
 
   release(&swap_lock);
@@ -105,6 +113,7 @@ swap_alloc_internal(int emergency)
       swap_set_bit(slot);
       swap_slot_state[slot] = SLOT_RESERVED;
       swap_slot_pid[slot] = -1;
+      swap_slot_pt[slot] = 0;
       swap_slot_va[slot] = 0;
       swap_stats.used_slots++;
 
@@ -167,6 +176,7 @@ swap_free(uint slot)
   swap_clear_bit(slot);
   swap_slot_state[slot] = SLOT_FREE;
   swap_slot_pid[slot] = -1;
+  swap_slot_pt[slot] = 0;
   swap_slot_va[slot] = 0;
   swap_stats.used_slots--;
 
@@ -189,26 +199,49 @@ swap_write_begin(uint slot)
 }
 
 static void
-swap_write_end(uint slot)
+swap_write_end(uint slot, int pid, pagetable_t pt, uint64 va)
 {
   acquire(&swap_lock);
   if (!swap_test_bit(slot) || swap_slot_state[slot] != SLOT_WRITING) {
     release(&swap_lock);
     panic("swap_write_end: invalid slot state");
   }
+  swap_slot_pid[slot] = pid;
+  swap_slot_pt[slot] = pt;
+  swap_slot_va[slot] = va;
   swap_slot_state[slot] = SLOT_VALID;
   swap_stats.swap_out_count++;
   release(&swap_lock);
 }
 
 static void
-swap_read_begin(uint slot)
+swap_write_abort(uint slot)
+{
+  acquire(&swap_lock);
+  if (!swap_test_bit(slot) || swap_slot_state[slot] != SLOT_WRITING ||
+      swap_stats.used_slots == 0) {
+    release(&swap_lock);
+    panic("swap_write_abort: invalid slot state");
+  }
+  swap_clear_bit(slot);
+  swap_slot_state[slot] = SLOT_FREE;
+  swap_slot_pid[slot] = -1;
+  swap_slot_pt[slot] = 0;
+  swap_slot_va[slot] = 0;
+  swap_stats.used_slots--;
+  release(&swap_lock);
+}
+
+static void
+swap_read_begin(uint slot, int pid, pagetable_t pt, uint64 va)
 {
   if (slot >= SWAP_SLOTS)
     panic("swap_read_begin: invalid slot");
 
   acquire(&swap_lock);
-  if (!swap_test_bit(slot) || swap_slot_state[slot] != SLOT_VALID) {
+  if (!swap_test_bit(slot) || swap_slot_state[slot] != SLOT_VALID ||
+      swap_slot_pid[slot] != pid || swap_slot_pt[slot] != pt ||
+      swap_slot_va[slot] != va) {
     release(&swap_lock);
     panic("swap_read_begin: invalid slot state");
   }
@@ -229,6 +262,81 @@ swap_read_end(uint slot)
   release(&swap_lock);
 }
 
+static void
+swap_read_abort(uint slot)
+{
+  acquire(&swap_lock);
+  if (!swap_test_bit(slot) || swap_slot_state[slot] != SLOT_READING) {
+    release(&swap_lock);
+    panic("swap_read_abort: invalid slot state");
+  }
+  swap_slot_state[slot] = SLOT_VALID;
+  release(&swap_lock);
+}
+
+int
+swap_slot_matches(uint slot, int pid, pagetable_t pt, uint64 va)
+{
+  int matches;
+
+  if (slot >= SWAP_SLOTS)
+    return 0;
+
+  acquire(&swap_lock);
+  matches = swap_test_bit(slot) && swap_slot_state[slot] == SLOT_VALID &&
+            swap_slot_pid[slot] == pid && swap_slot_pt[slot] == pt &&
+            swap_slot_va[slot] == va;
+  release(&swap_lock);
+  return matches;
+}
+
+int
+swap_slot_va_matches(uint slot, pagetable_t pt, uint64 va)
+{
+  int matches;
+
+  if (slot >= SWAP_SLOTS)
+    return 0;
+
+  acquire(&swap_lock);
+  matches = swap_test_bit(slot) && swap_slot_state[slot] == SLOT_VALID &&
+            swap_slot_pt[slot] == pt && swap_slot_va[slot] == va;
+  release(&swap_lock);
+  return matches;
+}
+
+void
+swap_inject_fault(int write, uint count)
+{
+  acquire(&swap_lock);
+  if (write)
+    swap_inject_write_fault = count;
+  else
+    swap_inject_read_fault = count;
+  release(&swap_lock);
+}
+
+int
+swap_should_fault(int write)
+{
+  int fault = 0;
+
+  acquire(&swap_lock);
+  if (write) {
+    if (swap_inject_write_fault != 0) {
+      swap_inject_write_fault--;
+      swap_stats.write_fault_count++;
+      fault = 1;
+    }
+  } else if (swap_inject_read_fault != 0) {
+    swap_inject_read_fault--;
+    swap_stats.read_fault_count++;
+    fault = 1;
+  }
+  release(&swap_lock);
+  return fault;
+}
+
 // Commit a completed read after the page-table entry points to RAM.
 void
 swap_in_commit(uint slot)
@@ -246,6 +354,7 @@ swap_in_commit(uint slot)
   swap_clear_bit(slot);
   swap_slot_state[slot] = SLOT_FREE;
   swap_slot_pid[slot] = -1;
+  swap_slot_pt[slot] = 0;
   swap_slot_va[slot] = 0;
   swap_stats.used_slots--;
   release(&swap_lock);
@@ -268,31 +377,43 @@ swap_in_abort(uint slot)
 }
 
 // Write one memory page to swap disk.
-void
-swap_out(uint slot, void *page, int pid, uint64 va)
+int
+swap_out(uint slot, void *page, int pid, pagetable_t pt, uint64 va)
 {
   if (slot >= SWAP_SLOTS || page == 0)
     panic("swap_out: invalid argument");
 
   swap_write_begin(slot);
-  acquire(&swap_lock);
-  swap_slot_pid[slot] = pid;
-  swap_slot_va[slot] = va;
-  release(&swap_lock);
-  virtio_swap_rw(page, slot, 1);
-  swap_write_end(slot);
+  if (swap_should_fault(1)) {
+    swap_write_abort(slot);
+    return -1;
+  }
+  if (virtio_swap_rw(page, slot, 1) < 0) {
+    swap_write_abort(slot);
+    return -1;
+  }
+  swap_write_end(slot, pid, pt, va);
+  return 0;
 }
 
 // Read one memory page from swap disk.
-void
-swap_in(uint slot, void *page)
+int
+swap_in(uint slot, void *page, int pid, pagetable_t pt, uint64 va)
 {
   if (slot >= SWAP_SLOTS || page == 0)
     panic("swap_in: invalid argument");
 
-  swap_read_begin(slot);
-  virtio_swap_rw(page, slot, 0);
+  swap_read_begin(slot, pid, pt, va);
+  if (swap_should_fault(0)) {
+    swap_read_abort(slot);
+    return -1;
+  }
+  if (virtio_swap_rw(page, slot, 0) < 0) {
+    swap_read_abort(slot);
+    return -1;
+  }
   swap_read_end(slot);
+  return 0;
 }
 
 // Copy thống kê Swap thực tế.

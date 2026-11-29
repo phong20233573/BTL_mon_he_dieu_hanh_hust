@@ -259,7 +259,7 @@ alloc3_desc(struct disk *d, int *idx)
 }
 
 // Generic block-device read/write operation.
-static void
+static int
 virtio_rw(struct disk *d, void *data, uint len, uint64 sector, int write)
 {
   uint64 sectors;
@@ -350,14 +350,14 @@ virtio_rw(struct disk *d, void *data, uint len, uint64 sector, int write)
     proc_vm_io_wait(0);
   }
 
-  if (d->info[idx[0]].status != 0)
-    panic("virtio request failed");
+  int result = d->info[idx[0]].status == 0 ? 0 : -1;
 
   d->info[idx[0]].done = 0;
 
   free_chain(d, idx[0]);
 
   release(&d->vdisk_lock);
+  return result;
 }
 
 // Existing filesystem interface.
@@ -369,7 +369,8 @@ virtio_disk_rw(struct buf *b, int write)
 
   b->disk = 1;
 
-  virtio_rw(&disks[0], b->data, BSIZE, sector, write);
+  if (virtio_rw(&disks[0], b->data, BSIZE, sector, write) < 0)
+    panic("virtio filesystem request failed");
 
   b->disk = 0;
 }
@@ -377,7 +378,7 @@ virtio_disk_rw(struct buf *b, int write)
 // Swap interface.
 // slot identifies a page in swap.img.
 // One page = 8 sectors.
-void
+int
 virtio_swap_rw(void *data, uint slot, int write)
 {
   uint64 sector;
@@ -400,7 +401,7 @@ virtio_swap_rw(void *data, uint slot, int write)
   if (sector > capacity_sectors || SECTORS_PER_PAGE > capacity_sectors - sector)
     panic("virtio_swap_rw: request out of range");
 
-  virtio_rw(&disks[1], data, PGSIZE, sector, write);
+  return virtio_rw(&disks[1], data, PGSIZE, sector, write);
 }
 
 // Handle completion interrupt from one device.
@@ -427,9 +428,6 @@ virtio_disk_intr(int dev)
     // Validate the descriptor ID before accessing info[].
     if (id >= NUM)
       panic("virtio interrupt: invalid descriptor id");
-
-    if (d->info[id].status != 0)
-      panic("virtio interrupt status");
 
     volatile int *done = d->info[id].done;
 

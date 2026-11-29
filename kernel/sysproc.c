@@ -158,3 +158,18 @@ sys_swap_dump(void)
   swap_dump_owners();
   return 0;
 }
+
+uint64
+sys_swap_fault_inject(void)
+{
+  int write;
+  int count;
+
+  argint(0, &write);
+  argint(1, &count);
+  if ((write != 0 && write != 1) || count < 0)
+    return -1;
+
+  swap_inject_fault(write, (uint)count);
+  return 0;
+}

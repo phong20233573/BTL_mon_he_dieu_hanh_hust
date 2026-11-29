@@ -16,8 +16,10 @@ struct swap_stat {
     page_faults; // Tổng số lần lỗi trang (Truy cập vào trang đã đẩy ra đĩa)
   uint64
     swap_out_count; // Tổng số lần đẩy trang từ RAM xuống đĩa Swap (Eviction)
-  uint64 swap_in_count; // Tổng số lần nạp trang từ đĩa Swap lên lại RAM
+  uint64   swap_in_count; // Tổng số lần nạp trang từ đĩa Swap lên lại RAM
+  uint64 write_fault_count; // Số lần ghi Swap Disk bị fault-inject
+  uint64 read_fault_count;  // Số lần đọc Swap Disk bị fault-inject
   uint64
-    used_slots; // Số ô nhớ (4KB/ô) đang bị chiếm dụng trên đĩa virtio thứ 2
+  used_slots; // Số ô nhớ (4KB/ô) đang bị chiếm dụng trên đĩa virtio thứ 2
 };
 #endif // SWAP_H

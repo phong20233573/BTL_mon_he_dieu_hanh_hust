@@ -207,6 +207,40 @@ def test_usertests(test=""):
     q.monitor('^ALL TESTS PASSED', progress='test', timeout=timeout)
     q.stop()
 
+def test_swaptest():
+    print("Test repeated swap cycles and process-exit cleanup")
+    q = QEMU(True)
+    q.cmd("swaptest\n")
+    q.monitor('^=== SWAP TEST PASSED ===', '^ERROR:', '^panic:',
+              '^usertrap\\(\\): unexpected',
+              progress='^Cycle|^Process exit', timeout=3600)
+    q.read()
+    if "=== SWAP TEST PASSED ===" not in q.output:
+        q.error("^=== SWAP TEST PASSED ===")
+    unmap_markers = re.findall(
+        r"^SWAPTEST_UNMAP_PID=(\d+) START=0x([0-9a-fA-F]+) END=0x([0-9a-fA-F]+)\r?$",
+        q.output, re.MULTILINE)
+    if len(unmap_markers) < 2:
+        q.error("missing swap-unmap owner markers")
+
+    owners = re.findall(r"^SWAP OWNER .* pid=(\d+) va=0x([0-9a-fA-F]+) ",
+                        q.output, re.MULTILINE)
+    for pid, start, end in unmap_markers:
+        start_va = int(start, 16)
+        end_va = int(end, 16)
+        if any(owner_pid == pid and start_va <= int(va, 16) < end_va
+               for owner_pid, va in owners):
+            q.error(f"swap slots for pid {pid} remained after heap unmap")
+
+    exit_pids = re.findall(r"^SWAPTEST_EXIT_PID=(\d+)\r?$", q.output,
+                           re.MULTILINE)
+    if not exit_pids:
+        q.error("missing process-exit owner marker")
+    for pid in exit_pids:
+        if any(owner_pid == pid for owner_pid, _ in owners):
+            q.error(f"swap slots for exited pid {pid} remained")
+    q.stop()
+
 def main():
     print(args)
     rex = r'%s' % args.testrex

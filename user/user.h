@@ -28,6 +28,7 @@ int sync(void);
 int swap_policy(int policy);
 int swap_stats(struct swap_stat *stats);
 int swap_dump(void);
+int swap_fault_inject(int write, int count);
 // ulib.c
 int stat(const char *, struct stat *);
 char *strcpy(char *, const char *);

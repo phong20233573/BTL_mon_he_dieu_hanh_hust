@@ -234,6 +234,8 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
       if (*pte & PTE_V)
         panic("uvmunmap: valid swap PTE");
       uint slot = PTE_SWAP_SLOT(*pte);
+      if (!swap_slot_va_matches(slot, pagetable, a))
+        panic("uvmunmap: swap slot owner mismatch");
 
       *pte = 0;
       // Do not make a slot reusable while a PTE still refers to it.
@@ -661,6 +663,9 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
       return 0;
     slot = PTE_SWAP_SLOT(*pte);
     flags = PTE_FLAGS(*pte);
+    int pid = proc_vm_pid(pagetable);
+    if (pid < 0 || !swap_slot_matches(slot, pid, pagetable, va))
+      return 0;
 
     // Do not restore pages without user permission.
     if ((flags & PTE_U) == 0)
@@ -671,8 +676,17 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
     if (mem == 0)
       return 0;
 
-    // Read the original page from swap storage.
-    swap_in(slot, (void *)mem);
+    // Read the original page from swap storage.  One transient read failure
+    // is retried once in the page-fault handler before abandoning the fault.
+    if (swap_in(slot, (void *)mem, pid, pagetable, va) < 0) {
+      kfree((void *)mem);
+      mem = (uint64)kalloc_user_page(1);
+      if (mem == 0 || swap_in(slot, (void *)mem, pid, pagetable, va) < 0) {
+        if (mem)
+          kfree((void *)mem);
+        return 0;
+      }
+    }
 
     // Restore the original PTE permissions.
     flags &= ~(PTE_SWAP | PTE_V);
@@ -730,6 +744,7 @@ swapout_one_internal(int emergency)
   uint slot;
   uint flags;
   int allocated_slot;
+  int pid;
 
   // Never start blocking swap I/O while the caller holds spinlocks.
   if (spinlock_depth() != 0)
@@ -781,6 +796,15 @@ swapout_one_internal(int emergency)
         continue;
       }
 
+      pid = proc_vm_pid(pt);
+      if (pid < 0) {
+        if (rmap_release_victim(pa) < 0)
+          panic("swapout: release victim without process owner");
+        if (proc_vm_release(pt) < 0)
+          panic("swapout: release process without process owner");
+        return -1;
+      }
+
       // Reserve a swap slot before performing disk I/O.
       allocated_slot = emergency ? swap_alloc_emergency() : swap_alloc();
 
@@ -796,7 +820,13 @@ swapout_one_internal(int emergency)
       flags = PTE_FLAGS(*pte);
 
       // No spinlock or process lock is held during disk I/O.
-      swap_out(slot, (void *)pa, proc_vm_pid(pt), va);
+      if (swap_out(slot, (void *)pa, pid, pt, va) < 0) {
+        if (rmap_release_victim(pa) < 0)
+          panic("swapout: release victim after disk write failure");
+        if (proc_vm_release(pt) < 0)
+          panic("swapout: release process after disk write failure");
+        return -1;
+      }
 
       // Reservation should keep this mapping stable. Revalidate anyway.
       if ((*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 || PTE2PA(*pte) != pa) {

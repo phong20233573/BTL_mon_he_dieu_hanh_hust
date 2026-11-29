@@ -46,3 +46,4 @@ entry("sync");
 entry("swap_policy");
 entry("swap_stats");
 entry("swap_dump");
+entry("swap_fault_inject");
