@@ -58,6 +58,7 @@ void            ireclaim(int);
 
 // kalloc.c
 void*           kalloc(void);
+void*           kalloc_user(void);
 void            kfree(void *);
 void            kinit(void);
 // Reverse Mapping (RMAP)
@@ -67,7 +68,7 @@ int rmap_lookup(uint64 pa, pagetable_t *pt, uint64 *va);
 void rmap_pin(uint64 pa);
 int rmap_reserve_victim(uint64 *pa, pagetable_t *pt, uint64 *va);
 void rmap_release_victim(uint64 pa);
-int rmap_temporarily_pin(uint64 pa);
+int rmap_temporarily_pin(uint64 pa, pagetable_t pt, uint64 va);
 void rmap_unpin(uint64 pa);
 void rmap_unregister(uint64 pa);
 
@@ -177,13 +178,15 @@ void            uvmfree(pagetable_t, uint64);
 void            uvmunmap(pagetable_t, uint64, uint64, int);
 void            uvmclear(pagetable_t, uint64);
 pte_t *         walk(pagetable_t, uint64, int);
-uint64          walkaddr(pagetable_t, uint64);
+uint64          uvmpin(pagetable_t, uint64, uint64, int);
+void            uvmunpin(uint64);
+void            vm_user_enter(pagetable_t);
+void            vm_user_leave(void);
+int             vm_user_active(pagetable_t);
 int             copyout(pagetable_t, uint64, uint64, char *, uint64);
 int             copyin(pagetable_t, uint64, char *, uint64, uint64);
 int             copyinstr(pagetable_t, uint64, char *, uint64, uint64);
-int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, uint64, int);
-int             swap_evict_one(void);
 
 // plic.c
 void            plicinit(void);
@@ -199,7 +202,7 @@ void            virtio_disk_intr(int);
 
 // Swap management
 void            swap_init(void);
-int             swap_alloc(void);
+int             swap_alloc(int);
 void            swap_free(uint);
 void            swap_out(uint, void *);
 void            swap_in(uint, void *);

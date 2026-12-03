@@ -1,3 +1,4 @@
+extern void debug_held_locks(void);
 #include "types.h"
 #include "param.h"
 #include "memlayout.h"
@@ -264,16 +265,21 @@ kfork(void)
 
   // Allocate process.
   if ((np = allocproc()) == 0) {
-    return -1;
-  }
+  return -1;
+}
 
-  // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
-    freeproc(np);
-    release(&np->lock);
-    return -1;
-  }
-  np->sz = p->sz;
+// Allow blocking swap I/O during uvmcopy.
+release(&np->lock);
+
+if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  acquire(&np->lock);
+  freeproc(np);
+  release(&np->lock);
+  return -1;
+}
+
+acquire(&np->lock);
+np->sz = p->sz;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -387,17 +393,36 @@ kwait(uint64 addr)
         if (pp->state == ZOMBIE) {
           // Found one.
           pid = pp->pid;
+          int xstate = pp->xstate;
+
+          // Do not hold spinlocks during blocking copyout.
+          release(&pp->lock);
+          release(&wait_lock);
+
           if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
-                      sizeof(pp->xstate)) < 0) {
+              copyout(p->pagetable, p->sz, addr,
+                      (char *)&xstate, sizeof(xstate)) < 0) {
+            return -1;
+          }
+
+          acquire(&wait_lock);
+          acquire(&pp->lock);
+
+          if (pp->pid != pid || pp->parent != p ||
+              pp->state != ZOMBIE) {
             release(&pp->lock);
             release(&wait_lock);
             return -1;
           }
+          // Detach before taking the sleeping VM lock during reclamation.
+          pagetable_t pagetable = pp->pagetable;
+          uint64 sz = pp->sz;
+          pp->pagetable = 0;
           pp->parent = 0;
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
+          proc_freepagetable(pagetable, sz);
           return pid;
         }
         release(&pp->lock);
@@ -484,8 +509,12 @@ sched(void)
 
   if (!holding(&p->lock))
     panic("sched p->lock");
-  if (mycpu()->noff != 1)
+  if (mycpu()->noff != 1) {
+  printk("[DEBUG] sched: pid=%d name=%s noff=%d\n",
+         p->pid, p->name, mycpu()->noff);
+  debug_held_locks();
     panic("sched locks");
+}
   if (p->state == RUNNING)
     panic("sched RUNNING");
   if (intr_get())

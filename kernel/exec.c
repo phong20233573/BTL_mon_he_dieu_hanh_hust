@@ -157,20 +157,15 @@ static int
 loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset,
         uint sz)
 {
-  uint i, n;
-  uint64 pa;
-
-  for (i = 0; i < sz; i += PGSIZE) {
-    pa = walkaddr(pagetable, va + i);
-    if (pa == 0)
-      panic("loadseg: address should exist");
-    if (sz - i < PGSIZE)
-      n = sz - i;
-    else
-      n = PGSIZE;
-    if (readi(ip, 0, (uint64)pa, offset + i, n) != n)
+  for (uint i = 0; i < sz; i += PGSIZE) {
+    uint64 pa = uvmpin(pagetable, va + sz, va + i, PTE_R);
+    if (!pa)
+      return -1;
+    uint n = sz - i < PGSIZE ? sz - i : PGSIZE;
+    int count = readi(ip, 0, pa, offset + i, n);
+    uvmunpin(pa);
+    if (count != n)
       return -1;
   }
-
   return 0;
 }

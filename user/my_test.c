@@ -375,14 +375,80 @@ test_data_integrity(int npages)
         after_in.swap_in_count > after_out.swap_in_count);
 }
 
+// FIFO should evict the two-page buffers before the newer pressure range.
+static void
+test_pipe_swapped(void)
+{
+  enum { N = 64, PRESSURE = 132 * 1024 * 1024 };
+  struct swap_stat before, filled, after_write, before_read, after_read;
+  int fd[2];
 
+  if (swap_policy(POLICY_FIFO) < 0 || pipe(fd) < 0) {
+    check("prepare FIFO and pipe", 0);
+    return;
+  }
 
+  uint64 brk = (uint64)sbrk(0);
+  int padding = (-(uint64)brk) % PGSIZE;
+  if (sbrk(padding) == (char *)-1) {
+    check("align pipe buffers", 0);
+    goto done;
+  }
+  char *buf = sbrk(4 * PGSIZE);
+  if (buf == (char *)-1) {
+    check("allocate pipe buffers", 0);
+    goto done;
+  }
+  char *src = buf + PGSIZE - N / 2;
+  char *dst = buf + 3 * PGSIZE - N / 2;
+  for (int i = 0; i < N; i++) {
+    src[i] = i + 11;
+    dst[i] = 0;
+  }
 
+  if (!get_swap_stats(&before) || sbrk(PRESSURE) == (char *)-1 ||
+      !get_swap_stats(&filled)) {
+    check("create swap pressure", 0);
+    goto done;
+  }
+  check("FIFO evicted old pages",
+        filled.swap_out_count >= before.swap_out_count + 4);
 
+  int sent = write(fd[1], src, N);
+  if (!get_swap_stats(&after_write)) {
+    check("read swap-out source counters", 0);
+    goto done;
+  }
+  check("pipe wrote all bytes across a page boundary", sent == N);
+  check("pipe write restored both source pages",
+        after_write.swap_in_count >= filled.swap_in_count + 2);
+  if (sent != N)
+    goto done;
 
+  check("invalid pipe read did not consume data",
+        read(fd[0], (void *)0x80000000L, 1) == -1);
+  if (!get_swap_stats(&before_read)) {
+    check("read counters before pipe read", 0);
+    goto done;
+  }
+  int received = read(fd[0], dst, N);
+  if (!get_swap_stats(&after_read)) {
+    check("read swap-out destination counters", 0);
+    goto done;
+  }
+  check("pipe read all bytes across a page boundary", received == N);
+  check("pipe read restored both destination pages",
+        after_read.swap_in_count >= before_read.swap_in_count + 2);
 
+  int intact = received == N;
+  for (int i = 0; intact && i < N; i++)
+    intact = dst[i] == i + 11;
+  check("pipe data survived swap", intact);
 
-
+done:
+  close(fd[0]);
+  close(fd[1]);
+}
 
 //------------------------------------------------------------------------------------------------------------------------------
 int
@@ -392,6 +458,7 @@ main(int argc, char *argv[])
     if (argc < 2) {
     printf("Usage:\n");
     printf("my_test api\n");
+    printf("my_test pipe\n");
     printf("my_test basic <pages>\n");
     printf("my_test out <pages>\n");
     printf("my_test in <pages>\n");
@@ -409,21 +476,18 @@ main(int argc, char *argv[])
     // Chạy 5 test System Call hiện tại.
     // Chuyển code kiểm thử cũ vào hàm test_api().
     test_api();
-  }
-  else if (npages <= 0) {
+  } else if (!strcmp(argv[1], "pipe")) {
+    test_pipe_swapped();
+  } else if (npages <= 0) {
     printf("[FAIL] Invalid page count\n");
     exit(1);
-  }
-  else if (!strcmp(argv[1], "basic")) {
+  } else if (!strcmp(argv[1], "basic")) {
     test_basic_memory(npages);
-  }
-  else if (!strcmp(argv[1], "out")) {
+  } else if (!strcmp(argv[1], "out")) {
     test_swap_out(npages);
-  }
-  else if (!strcmp(argv[1], "in")) {
+  } else if (!strcmp(argv[1], "in")) {
     test_swap_in(npages);
-  }
-  else if (!strcmp(argv[1], "integrity")) {
+  } else if (!strcmp(argv[1], "integrity")) {
     test_data_integrity(npages);
   }
   // else if (!strcmp(argv[1], "reuse")) {

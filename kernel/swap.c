@@ -13,6 +13,8 @@
 
 // Bitmap: 1 bit represents 1 swap slot
 static uchar swap_bitmap[SWAP_BITMAP_SIZE];
+static uint used_slots;
+static uint next_slot;
 
 // Lock protects bitmap operations
 static struct spinlock swap_lock;
@@ -70,12 +72,8 @@ swap_record_page_fault(void)
 void
 swap_get_stats(struct swap_stat *st)
 {
-  uint64 used_slots = 0;
-
   acquire(&swap_lock);
-  for (uint slot = 0; slot < SWAP_SLOTS; slot++)
-    if (swap_test_bit(slot))
-      used_slots++;
+  uint occupied = used_slots;
   release(&swap_lock);
 
   acquire(&swap_stats_lock);
@@ -83,7 +81,7 @@ swap_get_stats(struct swap_stat *st)
   st->page_faults = page_faults;
   st->swap_out_count = swap_out_count;
   st->swap_in_count = swap_in_count;
-  st->used_slots = used_slots;
+  st->used_slots = occupied;
   release(&swap_stats_lock);
 }
 
@@ -166,20 +164,23 @@ swap_init(void)
 // Allocate one free swap slot
 // Return slot number, or -1 if no slot is available
 int
-swap_alloc(void)
+swap_alloc(int restoring)
 {
   acquire(&swap_lock);
-
-  for (uint slot = 0; slot < SWAP_SLOTS; slot++) {
-    if (!swap_test_bit(slot)) {
-      swap_set_bit(slot);
-      release(&swap_lock);
-      return slot;
-    }
+  // A swap-in may have to evict a page before it can release its old slot.
+  if (used_slots >= SWAP_SLOTS - !restoring) {
+    release(&swap_lock);
+    return -1;
   }
 
+  while (swap_test_bit(next_slot))
+    next_slot = (next_slot + 1) % SWAP_SLOTS;
+  uint slot = next_slot;
+  swap_set_bit(slot);
+  used_slots++;
+  next_slot = (slot + 1) % SWAP_SLOTS;
   release(&swap_lock);
-  return -1;
+  return slot;
 }
 
 // Free a previously allocated swap slot
@@ -197,6 +198,9 @@ swap_free(uint slot)
   }
 
   swap_clear_bit(slot);
+  if (used_slots == SWAP_SLOTS)
+    next_slot = slot;
+  used_slots--;
   release(&swap_lock);
 }
 

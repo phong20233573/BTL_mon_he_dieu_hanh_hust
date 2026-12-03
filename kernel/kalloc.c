@@ -21,9 +21,14 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
+  uint freepages;
 } kmem;
+
+// Leave room for kernel callers that cannot sleep to reclaim a page.
+#define KERNEL_RESERVE 32
 #define NFRAMES ((PHYSTOP - KERNBASE) / PGSIZE)
 struct rmap_entry {
+  struct rmap_entry *next, *prev;
   pagetable_t
     pagetable; // con trỏ đến bảng trang của tiến trình đang sử dụng frame này
   uint64 va;   // địa chỉ ảo tương ứng với frame này trong tiến trình đó
@@ -37,7 +42,21 @@ struct rmap_entry {
 static struct rmap_entry rmap
   [NFRAMES]; // mảng rmap lưu trữ thông tin quản lý cho từng frame vật lý trong hệ thống. Mỗi phần tử của mảng tương ứng với một frame và chứa thông tin về bảng trang, địa chỉ ảo, trạng thái pinned, thời điểm nạp và tính hợp lệ của frame đó.
 
+static struct rmap_entry resident = {.next = &resident, .prev = &resident};
 static struct spinlock rmap_lock;
+
+// Caller holds rmap_lock.
+static void
+rmap_unlink(struct rmap_entry *entry)
+{
+  if (entry->next) {
+    entry->prev->next = entry->next;
+    entry->next->prev = entry->prev;
+    entry->next = 0;
+    entry->prev = 0;
+  }
+}
+
 static uint64 rmap_clock = 0;
 //rmap[i]: thông tin quản lý frame thứ i.
 //rmap_lock: bảo vệ mảng RMAP khi nhiều CPU cùng truy cập.
@@ -113,23 +132,24 @@ kfree(void *pa)
   acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
+  kmem.freepages++;
   release(&kmem.lock);
 }
 
 // Allocate one 4096-byte page of physical memory.
 // Returns a pointer that the kernel can use.
 // Returns 0 if the memory cannot be allocated.
-void *
-kalloc(void)
+static void *
+allocpage(uint reserve)
 {
-  struct run *r;
+  struct run *r = 0;
 
   acquire(&kmem.lock);
-  r = kmem.freelist;
-
-  if (r)
+  if (kmem.freepages > reserve) {
+    r = kmem.freelist;
     kmem.freelist = r->next;
-
+    kmem.freepages--;
+  }
   release(&kmem.lock);
 
   if (r) {
@@ -139,6 +159,19 @@ kalloc(void)
 
   return (void *)r;
 }
+
+void *
+kalloc(void)
+{
+  return allocpage(0);
+}
+
+void *
+kalloc_user(void)
+{
+  return allocpage(KERNEL_RESERVE);
+}
+
 int
 rmap_register(uint64 pa, pagetable_t pt, uint64 va)
 {
@@ -169,9 +202,12 @@ rmap_register(uint64 pa, pagetable_t pt, uint64 va)
   e->pinned = 0;
   e->load_time = ++rmap_clock;
   e->valid = 1;
+  e->next = &resident;
+  e->prev = resident.prev;
+  resident.prev->next = e;
+  resident.prev = e;
 
   release(&rmap_lock);
-  printk("[RMAP+] PA=%p PT=%p VA=%p\n", (void *)pa, (void *)pt, (void *)va);
   return 0;
 } //rmap_register: đăng ký mapping từ frame vật lý pa sang bảng trang pt và địa chỉ ảo va. Nếu frame đã được mapping, chỉ cho phép đăng ký lại với cùng bảng trang và địa chỉ ảo. Trả về 0 nếu thành công, -1 nếu thất bại.
 
@@ -208,6 +244,7 @@ rmap_unregister(uint64 pa)
 
   acquire(&rmap_lock);
 
+  rmap_unlink(&rmap[idx]);
   rmap[idx].pagetable = 0;
   rmap[idx].va = 0;
   rmap[idx].pinned = 0;
@@ -227,6 +264,7 @@ rmap_pin(uint64 pa)
   acquire(&rmap_lock);
 
   if (rmap[idx].valid) {
+    rmap_unlink(&rmap[idx]);
     rmap[idx].pagetable = 0;
     rmap[idx].va = 0;
     rmap[idx].pinned = 1;
@@ -261,30 +299,20 @@ select_victim_frame(void)
 int
 rmap_reserve_victim(uint64 *pa, pagetable_t *pt, uint64 *va)
 {
-  int victim = -1;
-  uint64 oldest = (uint64)-1;
-
-  if (pa == 0 || pt == 0 || va == 0)
-    return -1;
-
   acquire(&rmap_lock);
-  for (int i = 0; i < NFRAMES; i++) {
-    if (rmap[i].valid && !rmap[i].pinned && rmap[i].pagetable != 0 &&
-        rmap[i].load_time < oldest) {
-      oldest = rmap[i].load_time;
-      victim = i;
-    }
-  }
-
-  if (victim >= 0) {
-    rmap[victim].pinned = 1;
-    *pa = KERNBASE + (uint64)victim * PGSIZE;
-    *pt = rmap[victim].pagetable;
-    *va = rmap[victim].va;
+  for (struct rmap_entry *entry = resident.next; entry != &resident;
+       entry = entry->next) {
+    if (entry->pinned || vm_user_active(entry->pagetable))
+      continue;
+    entry->pinned = 1;
+    *pa = KERNBASE + (uint64)(entry - rmap) * PGSIZE;
+    *pt = entry->pagetable;
+    *va = entry->va;
+    release(&rmap_lock);
+    return 0;
   }
   release(&rmap_lock);
-
-  return victim < 0 ? -1 : 0;
+  return -1;
 }
 
 void
@@ -301,20 +329,26 @@ rmap_release_victim(uint64 pa)
   release(&rmap_lock);
 }
 
+// Check the mapping and reserve the frame under the same lock used by
+// victim selection. The VM lock keeps the page table alive during the check.
 int
-rmap_temporarily_pin(uint64 pa)
+rmap_temporarily_pin(uint64 pa, pagetable_t pt, uint64 va)
 {
   int idx = rmap_index(pa);
-
-  if (idx < 0)
+  if (idx < 0 || pt == 0 || va >= MAXVA || va % PGSIZE)
     return -1;
 
   acquire(&rmap_lock);
-  if (!rmap[idx].valid || rmap[idx].pinned || rmap[idx].pagetable == 0) {
+  struct rmap_entry *entry = &rmap[idx];
+  pte_t *pte = walk(pt, va, 0);
+  if (!entry->valid || entry->pinned || entry->pagetable != pt ||
+      entry->va != va || pte == 0 ||
+      (*pte & (PTE_V | PTE_U | PTE_SWAP)) != (PTE_V | PTE_U) ||
+      PTE2PA(*pte) != pa) {
     release(&rmap_lock);
     return -1;
   }
-  rmap[idx].pinned = 1;
+  entry->pinned = 1;
   release(&rmap_lock);
   return 0;
 }
@@ -323,13 +357,13 @@ void
 rmap_unpin(uint64 pa)
 {
   int idx = rmap_index(pa);
-
   if (idx < 0)
-    return;
+    panic("rmap_unpin: address");
 
   acquire(&rmap_lock);
-  if (rmap[idx].valid && rmap[idx].pagetable != 0)
-    rmap[idx].pinned = 0;
+  if (!rmap[idx].valid || !rmap[idx].pinned || !rmap[idx].pagetable)
+    panic("rmap_unpin: mapping");
+  rmap[idx].pinned = 0;
   release(&rmap_lock);
 }
 
@@ -340,11 +374,10 @@ rmap_count_pt(pagetable_t pt)
 
   acquire(&rmap_lock);
 
-  for (int i = 0; i < NFRAMES; i++) {
-    if (rmap[i].valid && rmap[i].pagetable == pt) {
+  for (struct rmap_entry *entry = resident.next; entry != &resident;
+       entry = entry->next)
+    if (entry->pagetable == pt)
       count++;
-    }
-  }
 
   release(&rmap_lock);
 

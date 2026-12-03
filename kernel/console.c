@@ -87,17 +87,14 @@ consolewrite(int user_src, uint64 src, int n)
 int
 consoleread(int user_dst, uint64 dst, int n)
 {
-  uint target;
-  int c;
-  char cbuf;
+  struct proc *p = myproc();
+  int copied = 0;
+  int done = 0;
 
-  target = n;
-  acquire(&cons.lock);
-  while (n > 0) {
-    // wait until interrupt handler has put some
-    // input into cons.buffer.
+  while (copied < n && !done) {
+    acquire(&cons.lock);
     while (cons.r == cons.w) {
-      if (killed(myproc())) {
+      if (killed(p)) {
         release(&cons.lock);
         return -1;
       }
@@ -106,35 +103,48 @@ consoleread(int user_dst, uint64 dst, int n)
       sleep();
       acquire(&cons.lock);
     }
+    if (cons.buf[cons.r % INPUT_BUF_SIZE] == C('D')) {
+      if (copied == 0)
+        cons.r++;
+      release(&cons.lock);
+      break;
+    }
 
-    c = cons.buf[cons.r++ % INPUT_BUF_SIZE];
+    uint64 pa = 0;
+    uint64 offset = dst % PGSIZE;
+    if (user_dst) {
+      release(&cons.lock);
+      pa = uvmpin(p->pagetable, p->sz, dst, PTE_W);
+      if (!pa)
+        break;
+      acquire(&cons.lock);
+    }
 
-    if (c == C('D')) { // end-of-file
-      if (n < target) {
-        // Save ^D for next time, to make sure
-        // caller gets a 0-byte result.
-        cons.r--;
+    while (cons.r != cons.w && copied < n && (!user_dst || offset < PGSIZE)) {
+      char c = cons.buf[cons.r % INPUT_BUF_SIZE];
+      if (c == C('D')) {
+        if (copied == 0)
+          cons.r++;
+        done = 1;
+        break;
       }
-      break;
+      cons.r++;
+      if (user_dst)
+        *(char *)(pa + offset++) = c;
+      else
+        *(char *)dst = c;
+      dst++;
+      copied++;
+      if (c == '\n') {
+        done = 1;
+        break;
+      }
     }
-
-    // copy the input byte to the user-space buffer.
-    cbuf = c;
-    if (either_copyout(user_dst, dst, &cbuf, 1) == -1)
-      break;
-
-    dst++;
-    --n;
-
-    if (c == '\n') {
-      // a whole line has arrived, return to
-      // the user-level read().
-      break;
-    }
+    release(&cons.lock);
+    if (pa)
+      uvmunpin(pa);
   }
-  release(&cons.lock);
-
-  return target - n;
+  return copied;
 }
 
 //
