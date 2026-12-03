@@ -162,6 +162,9 @@ freeproc(struct proc *p)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
   p->sz = 0;
+  p->swap_limit_end = 0;
+  p->swap_limit_frames = 0;
+  p->swap_region_faults = 0;
   p->pid = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -248,6 +251,8 @@ growproc(int n)
     }
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
+    if (sz < p->swap_limit_end)
+      vm_swap_limit(0, 0, 0);
   }
   p->sz = sz;
   return 0;
@@ -267,8 +272,11 @@ kfork(void)
     return -1;
   }
 
-  // Copy user memory from parent to child.
-  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
+  // The child remains in USED while copying can wait for swap I/O.
+  release(&np->lock);
+  int copied = uvmcopy(p->pagetable, np->pagetable, p->sz);
+  acquire(&np->lock);
+  if (copied < 0) {
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -385,19 +393,26 @@ kwait(uint64 addr)
 
         havekids = 1;
         if (pp->state == ZOMBIE) {
-          // Found one.
+          // Only this parent can reap the zombie. Copying the status can
+          // sleep, so drop both spinlocks while its exit status is stable.
           pid = pp->pid;
-          if (addr != 0 &&
-              copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
-                      sizeof(pp->xstate)) < 0) {
-            release(&pp->lock);
-            release(&wait_lock);
+          int status = pp->xstate;
+          release(&pp->lock);
+          release(&wait_lock);
+          if (addr != 0 && copyout(p->pagetable, p->sz, addr, (char *)&status,
+                                   sizeof(status)) < 0)
             return -1;
-          }
+
+          acquire(&wait_lock);
+          acquire(&pp->lock);
+          pagetable_t pagetable = pp->pagetable;
+          uint64 sz = pp->sz;
           pp->parent = 0;
+          pp->pagetable = 0;
           freeproc(pp);
           release(&pp->lock);
           release(&wait_lock);
+          proc_freepagetable(pagetable, sz);
           return pid;
         }
         release(&pp->lock);

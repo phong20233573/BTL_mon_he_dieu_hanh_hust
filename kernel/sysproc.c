@@ -116,12 +116,10 @@ sys_swap_policy(void)
   int policy;
   argint(0, &policy);
 
-  // Kiểm tra miền giá trị hợp lệ (0: FIFO, 1: CLOCK, 2: AGING, 3: WORKSET)
-  if (policy < POLICY_FIFO || policy > POLICY_WORKSET)
+  if (policy != POLICY_FIFO && policy != POLICY_CLOCK)
     return -1;
 
-  swap_set_policy(policy);
-  swap_reset_counters();
+  vm_swap_policy(policy);
   return 0;
 }
 
@@ -130,20 +128,30 @@ sys_swap_stats(void)
 {
   uint64 user_addr;
   struct proc *p = myproc();
-  struct swap_stat stat;
+  struct swap_stat stat = {0};
 
   argaddr(0, &user_addr);
 
-  // Chốt chặn 1: Từ chối con trỏ NULL (0x0)
   if (user_addr == 0)
     return -1;
 
   swap_get_stats(&stat);
+  stat.free_pages = kfreepages();
+  stat.region_page_faults = p->swap_region_faults;
 
-  // Chép snapshot thống kê thật từ Kernel sang User.
-  if (copyout(p->pagetable, p->sz, user_addr, (char *)&stat,
-              sizeof(stat)) < 0)
+  if (copyout(p->pagetable, p->sz, user_addr, (char *)&stat, sizeof(stat)) < 0)
     return -1;
 
   return 0;
+}
+
+uint64
+sys_swap_limit(void)
+{
+  uint64 base;
+  int pages, frames;
+  argaddr(0, &base);
+  argint(1, &pages);
+  argint(2, &frames);
+  return vm_swap_limit(base, pages, frames);
 }

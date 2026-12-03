@@ -152,10 +152,14 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
 	$U/_my_test\
+	$U/_swapbench\
 	$U/_x2ram\
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+FS_IMAGE ?= fs.img
+SWAP_IMAGE ?= swap.img
+
+$(FS_IMAGE): mkfs/mkfs README $(UPROGS)
+	mkfs/mkfs $@ README $(UPROGS)
 
 -include kernel/*.d user/*.d
 
@@ -179,24 +183,29 @@ endif
 
 QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
-QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
+QEMUOPTS += -drive file=$(FS_IMAGE),if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 # Disk 2: swap storage
-QEMUOPTS += -drive file=swap.img,if=none,format=raw,id=x1
+QEMUOPTS += -drive file=$(SWAP_IMAGE),if=none,format=raw,id=x1
 QEMUOPTS += -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
 
-# Create 64 MB swap disk if it does not exist
-swap.img:
-	dd if=/dev/zero of=swap.img bs=1M count=64
+# Keep the disk image in sync with the slot count compiled into the kernel.
+SWAP_MIB := $(shell awk '/^#define SWAP_MIB / {print $$3}' $K/swap.h)
+.PHONY: FORCE
+$(SWAP_IMAGE): FORCE
+	@size=$$(($(SWAP_MIB) * 1024 * 1024)); \
+	if [ ! -f $@ ] || [ "$$(wc -c < $@)" -ne "$$size" ]; then \
+	  dd if=/dev/zero of=$@ bs=1 count=0 seek=$$size; \
+	fi
 
-qemu: check-qemu-version $K/kernel fs.img swap.img
+qemu: check-qemu-version $K/kernel $(FS_IMAGE) $(SWAP_IMAGE)
 	$(QEMU) $(QEMUOPTS)
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
 
-qemu-gdb: $K/kernel .gdbinit fs.img swap.img
+qemu-gdb: $K/kernel .gdbinit $(FS_IMAGE) $(SWAP_IMAGE)
 	@echo "*** Now run 'gdb' in another window." 1>&2
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 
@@ -213,3 +222,7 @@ check-qemu-version:
 .PHONY: fmt
 fmt:
 	clang-format -i $(wildcard kernel/*.[ch] user/*.[ch] mkfs/*.c)
+
+.PHONY: test
+test:
+	./test-xv6.py project

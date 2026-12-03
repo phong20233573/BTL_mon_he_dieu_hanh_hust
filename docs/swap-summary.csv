@@ -1,0 +1,5 @@
+policy,workload,runs,mean_fault_rate_percent,stdev_percentage_points,min_fault_rate_percent,max_fault_rate_percent,mean_faults,stdev_faults,mean_swap_in,stdev_swap_in,mean_swap_out,stdev_swap_out
+fifo,scan,5,100.0000,0.0000,100.0000,100.0000,65536.0000,0.0000,65538.0000,0.0000,65538.0000,0.0000
+clock,scan,5,100.0000,0.0000,100.0000,100.0000,65536.0000,0.0000,65536.0000,0.0000,65536.0000,0.0000
+fifo,locality,5,50.0977,0.0000,50.0977,50.0977,65664.0000,0.0000,65666.0000,0.0000,65666.0000,0.0000
+clock,locality,5,50.0763,0.0000,50.0763,50.0763,65636.0000,0.0000,65636.0000,0.0000,65636.0000,0.0000

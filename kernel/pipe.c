@@ -77,13 +77,14 @@ int
 pipewrite(struct pipe *pi, uint64 addr, int n)
 {
   int i = 0;
+  uint64 pa = 0, pinned_va = 0;
   struct proc *pr = myproc();
 
   acquire(&pi->lock);
   while (i < n) {
     if (pi->readopen == 0 || killed(pr)) {
-      release(&pi->lock);
-      return -1;
+      i = -1;
+      break;
     }
     if (pi->nwrite == pi->nread + PIPESIZE) { //DOC: pipewrite-full
       wakeup(&pi->nread);
@@ -91,53 +92,92 @@ pipewrite(struct pipe *pi, uint64 addr, int n)
       release(&pi->lock);
       sleep();
       acquire(&pi->lock);
-    } else {
-      char ch;
-      if (copyin(pr->pagetable, pr->sz, &ch, addr + i, 1) == -1) {
+      continue;
+    }
+
+    // Resolve and pin a new page outside the pipe spinlock.
+    uint64 va = addr + i;
+    if (!pa || PGROUNDDOWN(va) != pinned_va) {
+      release(&pi->lock);
+      if (pa)
+        uvmunpin(pa);
+      pa = uvmpin(pr->pagetable, pr->sz, va, PTE_R);
+      pinned_va = PGROUNDDOWN(va);
+      acquire(&pi->lock);
+      if (!pa) {
         if (i == 0)
           i = -1;
         break;
       }
-      pi->data[pi->nwrite++ % PIPESIZE] = ch;
-      i++;
+      if (!pi->readopen || killed(pr)) {
+        i = -1;
+        break;
+      }
+      if (pi->nwrite == pi->nread + PIPESIZE)
+        continue;
     }
+
+    do {
+      pi->data[pi->nwrite++ % PIPESIZE] = *(char *)(pa + (addr + i) % PGSIZE);
+      i++;
+    } while (i < n && (addr + i) % PGSIZE && pi->nwrite - pi->nread < PIPESIZE);
   }
   wakeup(&pi->nread);
   release(&pi->lock);
-
+  if (pa)
+    uvmunpin(pa);
   return i;
 }
 
 int
 piperead(struct pipe *pi, uint64 addr, int n)
 {
-  int i;
+  int i = 0;
+  uint64 pa = 0, pinned_va = 0;
   struct proc *pr = myproc();
-  char ch;
 
   acquire(&pi->lock);
-  while (pi->nread == pi->nwrite && pi->writeopen) { //DOC: pipe-empty
-    if (killed(pr)) {
+  while (i < n) {
+    while (pi->nread == pi->nwrite && pi->writeopen && i == 0) {
+      if (killed(pr)) {
+        i = -1;
+        goto done;
+      }
+      sleep_prepare(&pi->nread); //DOC: piperead-sleep
       release(&pi->lock);
-      return -1;
+      sleep();
+      acquire(&pi->lock);
     }
-    sleep_prepare(&pi->nread); //DOC: piperead-sleep
-    release(&pi->lock);
-    sleep();
-    acquire(&pi->lock);
-  }
-  for (i = 0; i < n; i++) { //DOC: piperead-copy
     if (pi->nread == pi->nwrite)
       break;
-    ch = pi->data[pi->nread % PIPESIZE];
-    if (copyout(pr->pagetable, pr->sz, addr + i, &ch, 1) == -1) {
-      if (i == 0)
-        i = -1;
-      break;
+
+    uint64 va = addr + i;
+    if (!pa || PGROUNDDOWN(va) != pinned_va) {
+      release(&pi->lock);
+      if (pa)
+        uvmunpin(pa);
+      pa = uvmpin(pr->pagetable, pr->sz, va, PTE_W);
+      pinned_va = PGROUNDDOWN(va);
+      acquire(&pi->lock);
+      if (!pa) {
+        if (i == 0)
+          i = -1;
+        break;
+      }
+      if (pi->nread == pi->nwrite)
+        continue;
     }
-    pi->nread++;
+
+    do {
+      *(char *)(pa + (addr + i) % PGSIZE) = pi->data[pi->nread++ % PIPESIZE];
+      i++;
+    } while (i < n && (addr + i) % PGSIZE && pi->nread != pi->nwrite);
   }
-  wakeup(&pi->nwrite); //DOC: piperead-wakeup
+
+done:
+  wakeup(&pi->nwrite);
   release(&pi->lock);
+  if (pa)
+    uvmunpin(pa);
   return i;
 }

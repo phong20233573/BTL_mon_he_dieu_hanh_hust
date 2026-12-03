@@ -6,15 +6,23 @@
 // Stress xv6 logging system by having several processes writing
 // concurrently to their own file (e.g., logstress f1 f2 f3 f4)
 
-#define BUFSZ 500
+enum { N = 250, SZ = 512 };
 
-char buf[BUFSZ];
+static char buf[SZ];
 
 int
 main(int argc, char **argv)
 {
   int fd, n;
-  enum { N = 250, SZ = 2000 };
+  for (int i = 1; i < argc; i++) {
+    fd = open(argv[i], O_CREATE | O_RDWR);
+    if (fd < 0) {
+      printf("%s: create %s failed\n", argv[0], argv[i]);
+      exit(1);
+    }
+    close(fd);
+  }
+  printf("logstress: writing\n");
 
   for (int i = 1; i < argc; i++) {
     int pid1 = fork();
@@ -23,9 +31,9 @@ main(int argc, char **argv)
       exit(1);
     }
     if (pid1 == 0) {
-      fd = open(argv[i], O_CREATE | O_RDWR);
+      fd = open(argv[i], O_RDWR);
       if (fd < 0) {
-        printf("%s: create %s failed\n", argv[0], argv[i]);
+        printf("%s: open %s failed\n", argv[0], argv[i]);
         exit(1);
       }
       memset(buf, '0' + i, SZ);

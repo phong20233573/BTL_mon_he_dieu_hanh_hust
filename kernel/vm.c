@@ -1,32 +1,228 @@
 #include "param.h"
 #include "types.h"
 #include "memlayout.h"
-#include "elf.h"
 #include "riscv.h"
 #include "defs.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
-#include "fs.h"
 #include "swap.h"
 
-/*
- * the kernel's page table.
- */
 pagetable_t kernel_pagetable;
+extern char etext[];
+extern char trampoline[];
 
-static char *
-user_kalloc(void)
+#define NFRAMES ((PHYSTOP - KERNBASE) / PGSIZE)
+
+// A resident user frame leads back to its owning page table and virtual page.
+struct rmap_entry {
+  pagetable_t pagetable;
+  uint64 va;
+  uint pins;
+  struct rmap_entry *next;
+  struct rmap_entry *prev;
+};
+
+static struct rmap_entry frames[NFRAMES];
+static struct rmap_entry resident = {.next = &resident, .prev = &resident};
+static struct rmap_entry *clock_hand = &resident;
+static struct sleeplock vm_lock;
+static pagetable_t active_user[NCPU];
+
+static struct rmap_entry *
+rmap_for(uint64 pa)
 {
-  char *mem = kalloc();
-
-  if (mem == 0 && swap_evict_one() == 0)
-    mem = kalloc();
-  return mem;
+  return &frames[(pa - KERNBASE) / PGSIZE];
 }
 
-extern char etext[]; // kernel.ld sets this to end of kernel code.
+static void
+rmap_add(uint64 pa, pagetable_t pagetable, uint64 va)
+{
+  struct rmap_entry *frame = rmap_for(pa);
+  if (frame->pagetable)
+    panic("rmap_add");
+  frame->pagetable = pagetable;
+  frame->va = va;
+  frame->prev = resident.prev;
+  frame->next = &resident;
+  resident.prev->next = frame;
+  resident.prev = frame;
+}
 
-extern char trampoline[]; // trampoline.S
+static void
+rmap_remove(uint64 pa)
+{
+  struct rmap_entry *frame = rmap_for(pa);
+  if (!frame->pagetable || frame->pins)
+    panic("rmap_remove");
+  if (clock_hand == frame)
+    clock_hand = frame->next;
+  frame->prev->next = frame->next;
+  frame->next->prev = frame->prev;
+  *frame = (struct rmap_entry){0};
+}
+
+// The trampoline has already switched away from the user page table and
+// flushed its TLB before usertrap calls this function.
+void
+vm_user_leave(void)
+{
+  __atomic_store_n(&active_user[cpuid()], 0, __ATOMIC_RELEASE);
+}
+
+// Called with interrupts off, before installing the user trap vector.
+void
+vm_user_enter(pagetable_t pagetable)
+{
+  acquiresleep(&vm_lock);
+  __atomic_store_n(&active_user[cpuid()], pagetable, __ATOMIC_RELEASE);
+  releasesleep(&vm_lock);
+}
+
+void
+vm_swap_policy(int policy)
+{
+  acquiresleep(&vm_lock);
+  clock_hand = resident.next;
+  myproc()->swap_region_faults = 0;
+  swap_set_policy(policy);
+  releasesleep(&vm_lock);
+}
+
+static int
+evictable(struct rmap_entry *frame, struct proc *scope)
+{
+  if (scope && (frame->pagetable != scope->pagetable ||
+                frame->va < scope->swap_limit_start ||
+                frame->va >= scope->swap_limit_end))
+    return 0;
+  if (frame->pins)
+    return 0;
+  for (int cpu = 0; cpu < NCPU; cpu++)
+    if (__atomic_load_n(&active_user[cpu], __ATOMIC_ACQUIRE) ==
+        frame->pagetable)
+      return 0;
+  return 1;
+}
+
+static pte_t *walk(pagetable_t, uint64, int, int);
+
+static struct rmap_entry *
+choose_victim(struct proc *scope)
+{
+  if (swap_get_policy() == POLICY_FIFO) {
+    for (struct rmap_entry *f = resident.next; f != &resident; f = f->next)
+      if (evictable(f, scope))
+        return f;
+    return 0;
+  }
+
+  // A complete first pass can give each eligible frame a second chance.
+  if (clock_hand == &resident)
+    clock_hand = resident.next;
+  struct rmap_entry *start = clock_hand;
+  if (start == &resident)
+    return 0;
+  for (int pass = 0; pass < 2; pass++) {
+    do {
+      struct rmap_entry *f = clock_hand;
+      clock_hand = f->next == &resident ? resident.next : f->next;
+      if (!evictable(f, scope))
+        continue;
+      pte_t *pte = walk(f->pagetable, f->va, 0, 0);
+      if ((*pte & PTE_A) == 0)
+        return f;
+      // The owner is outside user mode, with no live user TLB entries.
+      *pte &= ~PTE_A;
+    } while (clock_hand != start);
+  }
+  return 0;
+}
+
+// Caller holds vm_lock. Return the reclaimed frame directly so a competing
+// kernel allocation cannot take it between eviction and reuse.
+static void *
+evict_page(int swapin, struct proc *scope)
+{
+  int slot = swap_alloc(swapin);
+  if (slot < 0)
+    return 0;
+  struct rmap_entry *f = choose_victim(scope);
+  if (!f) {
+    swap_free(slot);
+    return 0;
+  }
+
+  uint64 pa = KERNBASE + (uint64)(f - frames) * PGSIZE;
+  pte_t *pte = walk(f->pagetable, f->va, 0, 0);
+  if (pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U) ||
+      PTE2PA(*pte) != pa)
+    panic("swap victim");
+  swap_out(slot, (void *)pa);
+  *pte = PTE_MAKE_SWAP(slot, PTE_FLAGS(*pte));
+  rmap_remove(pa);
+  return (void *)pa;
+}
+
+static void *
+user_kalloc(int swapin)
+{
+  void *mem = kalloc_user();
+  return mem ? mem : evict_page(swapin, 0);
+}
+
+// Monitor a heap range, with an optional resident limit for a small lazy
+// range. Code and stack accesses are excluded from its fault count.
+int
+vm_swap_limit(uint64 base, int pages, int frames)
+{
+  struct proc *p = myproc();
+  if (pages == 0 && frames == 0 && base == 0) {
+    p->swap_limit_end = 0;
+    p->swap_limit_frames = 0;
+    p->swap_region_faults = 0;
+    return 0;
+  }
+
+  if (base % PGSIZE || base >= p->sz || pages <= 0 || frames < 0 ||
+      pages < frames || (frames && pages > 1024) ||
+      (uint64)pages > (p->sz - base) / PGSIZE)
+    return -1;
+
+  uint64 end = base + (uint64)pages * PGSIZE;
+  acquiresleep(&vm_lock);
+  for (uint64 va = base; frames && va < end; va += PGSIZE) {
+    pte_t *pte = walk(p->pagetable, va, 0, 0);
+    if (pte && *pte) {
+      releasesleep(&vm_lock);
+      return -1;
+    }
+  }
+  p->swap_limit_start = base;
+  p->swap_limit_end = end;
+  p->swap_limit_frames = frames;
+  p->swap_region_faults = 0;
+  releasesleep(&vm_lock);
+  return 0;
+}
+
+static void *
+alloc_user_frame(pagetable_t pagetable, uint64 va, int swapin)
+{
+  struct proc *p = myproc();
+  if (p->swap_limit_frames && pagetable == p->pagetable &&
+      va >= p->swap_limit_start && va < p->swap_limit_end) {
+    int resident_pages = 0;
+    for (uint64 a = p->swap_limit_start; a < p->swap_limit_end; a += PGSIZE) {
+      pte_t *pte = walk(pagetable, a, 0, 0);
+      if (pte && (*pte & PTE_V))
+        resident_pages++;
+    }
+    if (resident_pages >= p->swap_limit_frames)
+      return evict_page(swapin, p);
+  }
+  return user_kalloc(swapin);
+}
 
 // Make a direct-map page table for the kernel.
 pagetable_t
@@ -79,6 +275,7 @@ kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
 void
 kvminit(void)
 {
+  initsleeplock(&vm_lock, "vm");
   kernel_pagetable = kvmmake();
 }
 
@@ -96,20 +293,9 @@ kvminithart()
   sfence_vma();
 }
 
-// Return the address of the PTE in page table pagetable
-// that corresponds to virtual address va.  If alloc!=0,
-// create any required page-table pages.
-//
-// The risc-v Sv39 scheme has three levels of page-table
-// pages. A page-table page contains 512 64-bit PTEs.
-// A 64-bit virtual address is split into five fields:
-//   39..63 -- must be zero.
-//   30..38 -- 9 bits of level-2 index.
-//   21..29 -- 9 bits of level-1 index.
-//   12..20 -- 9 bits of level-0 index.
-//    0..11 -- 12 bits of byte offset within the page.
-pte_t *
-walk(pagetable_t pagetable, uint64 va, int alloc)
+// Walk Sv39. User page-table growth may reclaim memory under vm_lock.
+static pte_t *
+walk(pagetable_t pagetable, uint64 va, int alloc, int user)
 {
   if (va >= MAXVA)
     panic("walk");
@@ -119,7 +305,10 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
     if (*pte & PTE_V) {
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
-      if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
+      if (!alloc)
+        return 0;
+      pagetable = user ? user_kalloc(0) : kalloc();
+      if (pagetable == 0)
         return 0;
       memset(pagetable, 0, PGSIZE);
       *pte = PA2PTE(pagetable) | PTE_V;
@@ -128,514 +317,330 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   return &pagetable[PX(0, va)];
 }
 
-// Look up a virtual address, return the physical address,
-// or 0 if not mapped.
-// Can only be used to look up user pages.
-uint64
-walkaddr(pagetable_t pagetable, uint64 va)
-{
-  pte_t *pte;
-  uint64 pa;
-
-  if (va >= MAXVA)
-    return 0;
-
-  pte = walk(pagetable, va, 0);
-  if (pte == 0)
-    return 0;
-  if ((*pte & PTE_V) == 0)
-    return 0;
-  if ((*pte & PTE_U) == 0)
-    return 0;
-  pa = PTE2PA(*pte);
-  return pa;
-}
-
-// Create PTEs for virtual addresses starting at va that refer to
-// physical addresses starting at pa.
-// va and size MUST be page-aligned.
-// Returns 0 on success, -1 if walk() couldn't
-// allocate a needed page-table page.
+// Installs mappings for the kernel, the trampoline and the trapframe.
 int
-mappages(
-  pagetable_t pagetable, uint64 va, uint64 size, uint64 pa,
-  int perm) //pa có được khi khi gọi kalloc() trong uvmalloc() hoặc vmfault()
+mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
-  uint64 a, last;
-  pte_t *pte;
+  if (va % PGSIZE || size % PGSIZE || size == 0)
+    panic("mappages: alignment");
 
-  if ((va % PGSIZE) != 0)
-    panic("mappages: va not aligned");
-
-  if ((size % PGSIZE) != 0)
-    panic("mappages: size not aligned");
-
-  if (size == 0)
-    panic("mappages: size");
-
-  a = va;
-  last = va + size - PGSIZE;
-  for (;;) {
-    if ((pte = walk(pagetable, a, 1)) == 0)
+  for (uint64 a = va; a - va < size; a += PGSIZE, pa += PGSIZE) {
+    pte_t *pte = walk(pagetable, a, 1, 0);
+    if (pte == 0)
       return -1;
-    if (*pte & PTE_V)
+    if (*pte)
       panic("mappages: remap");
     *pte = PA2PTE(pa) | perm | PTE_V;
-    // Register only user-accessible pages.
-    if (
-      perm &
-      PTE_U) { //Trong xv6, PTE_U là cờ cho phép truy cập trang từ chế độ User.
-      if (rmap_register(pa, pagetable, a) != 0) {
-        panic("mappages: rmap_register");
-      }
-    }
-    if (a == last)
-      break;
-    a += PGSIZE;
-    pa += PGSIZE;
   }
   return 0;
 }
 
-// create an empty user page table.
-// returns 0 if out of memory.
 pagetable_t
-uvmcreate()
+uvmcreate(void)
 {
-  pagetable_t pagetable;
-  pagetable = (pagetable_t)kalloc();
-  if (pagetable == 0)
-    return 0;
-  memset(pagetable, 0, PGSIZE);
+  pagetable_t pagetable = kalloc();
+  if (pagetable)
+    memset(pagetable, 0, PGSIZE);
   return pagetable;
 }
 
-// Remove npages of mappings starting from va. va must be
-// page-aligned. It's OK if the mappings don't exist.
-// Optionally free the physical memory.
+static void
+map_user_page(pagetable_t pagetable, uint64 va, pte_t *pte, uint64 pa,
+              int flags)
+{
+  *pte = PA2PTE(pa) | flags | PTE_V;
+  if (flags & PTE_U)
+    rmap_add(pa, pagetable, va);
+}
+
+// Also used for private, non-user trampoline and trapframe mappings.
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a;
-  pte_t *pte;
+  if (va % PGSIZE)
+    panic("uvmunmap: alignment");
 
-  if ((va % PGSIZE) != 0)
-    panic("uvmunmap: not aligned");
-
-  for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
-    if ((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+  for (uint64 a = va; a - va < npages * PGSIZE; a += PGSIZE) {
+    pte_t *pte = walk(pagetable, a, 0, 0);
+    if (!pte || !*pte)
       continue;
     if (*pte & PTE_SWAP) {
-      uint slot = PTE_SWAP_SLOT(*pte);
-      if (do_free) {
-        swap_page_remove(slot);
-        swap_free(slot);
-      }
-      *pte = 0;
-      continue;
-    }
-    if ((*pte & PTE_V) == 0) // has physical page been allocated?
-      continue;
-    uint64 pa = PTE2PA(*pte);
-
-    // Remove mapping metadata.
-    if (*pte & PTE_U) {
-      if (do_free) {
-        rmap_unregister(pa);
-      } else {
-        rmap_pin(pa);
-      }
-    }
-
-    if (do_free) {
+      swap_free(PTE_SWAP_SLOT(*pte));
+    } else if (do_free && (*pte & PTE_V)) {
+      uint64 pa = PTE2PA(*pte);
+      if (*pte & PTE_U)
+        rmap_remove(pa);
       kfree((void *)pa);
     }
-
-    *pte = 0;
     *pte = 0;
   }
 }
 
-// Allocate PTEs and physical memory to grow a process from oldsz to
-// newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
-  char *mem;
-  pte_t *pte;
-  uint64 a;
-
-  if (newsz < oldsz)
+  if (newsz <= oldsz)
     return oldsz;
 
-  oldsz = PGROUNDUP(oldsz);
-  for (a = oldsz; a < newsz; a += PGSIZE) {
-    pte = walk(pagetable, a, 1);
-    if (pte == 0 && swap_evict_one() == 0)
-      pte = walk(pagetable, a, 1);
-    if (pte == 0) {
-      uvmdealloc(pagetable, a, oldsz);
-      return 0;
-    }
-    mem = user_kalloc();
-    if (mem == 0) {
-      uvmdealloc(pagetable, a, oldsz);
+  uint64 start = PGROUNDUP(oldsz);
+  acquiresleep(&vm_lock);
+  for (uint64 a = start; a < newsz; a += PGSIZE) {
+    pte_t *pte = walk(pagetable, a, 1, 1);
+    void *mem = pte ? alloc_user_frame(pagetable, a, 0) : 0;
+    if (!mem) {
+      uvmunmap(pagetable, start, (a - start) / PGSIZE, 1);
+      releasesleep(&vm_lock);
       return 0;
     }
     memset(mem, 0, PGSIZE);
-    if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) !=
-        0) {
-      kfree(mem);
-      uvmdealloc(pagetable, a, oldsz);
-      return 0;
-    }
+    map_user_page(pagetable, a, pte, (uint64)mem, PTE_R | PTE_U | xperm);
   }
+  releasesleep(&vm_lock);
   return newsz;
 }
 
-// Deallocate user pages to bring the process size from oldsz to
-// newsz.  oldsz and newsz need not be page-aligned, nor does newsz
-// need to be less than oldsz.  oldsz can be larger than the actual
-// process size.  Returns the new process size.
 uint64
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
   if (newsz >= oldsz)
     return oldsz;
 
-  if (PGROUNDUP(newsz) < PGROUNDUP(oldsz)) {
-    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+  uint64 start = PGROUNDUP(newsz);
+  uint64 end = PGROUNDUP(oldsz);
+  if (start < end) {
+    acquiresleep(&vm_lock);
+    uvmunmap(pagetable, start, (end - start) / PGSIZE, 1);
+    releasesleep(&vm_lock);
   }
-
   return newsz;
 }
 
-// Recursively free page-table pages.
-// All leaf mappings must already have been removed.
-void
+static void
 freewalk(pagetable_t pagetable)
 {
-  // there are 2^9 = 512 PTEs in a page table.
   for (int i = 0; i < 512; i++) {
     pte_t pte = pagetable[i];
     if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0) {
-      // this PTE points to a lower-level page table.
-      uint64 child = PTE2PA(pte);
-      freewalk((pagetable_t)child);
-      pagetable[i] = 0;
-    } else if (pte & PTE_V) {
+      freewalk((pagetable_t)PTE2PA(pte));
+    } else if (pte) {
       panic("freewalk: leaf");
     }
   }
-  kfree((void *)pagetable);
+  kfree(pagetable);
 }
 
-// Free user memory pages,
-// then free page-table pages.
 void
 uvmfree(pagetable_t pagetable, uint64 sz)
 {
-  if (sz > 0)
+  if (sz) {
+    acquiresleep(&vm_lock);
     uvmunmap(pagetable, 0, PGROUNDUP(sz) / PGSIZE, 1);
-
-  // All user mappings of this page table must be removed.
-  if (rmap_count_pt(pagetable) != 0) {
-    panic("uvmfree: rmap leak");
+    releasesleep(&vm_lock);
   }
-
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i;
-  uint flags;
-  char *mem;
-
-  for (i = 0; i < sz; i += PGSIZE) {
-    if ((pte = walk(old, i, 0)) == 0)
-      continue; // page table entry hasn't been allocated
-    if (*pte & PTE_SWAP) {
-      if (vmfault(old, sz, i, 1) == 0)
-        goto err;
-      pte = walk(old, i, 0);
+  uint64 va;
+  acquiresleep(&vm_lock);
+  for (va = 0; va < sz; va += PGSIZE) {
+    pte_t *src = walk(old, va, 0, 0);
+    if (!src || !*src)
+      continue;
+    pte_t *dst = walk(new, va, 1, 1);
+    if (!dst)
+      goto fail;
+    // Reclaim may have swapped out the source. Pin a resident source across
+    // destination allocation, or copy a swapped source directly from disk.
+    pte_t source = *src;
+    struct rmap_entry *pin = 0;
+    if ((source & (PTE_V | PTE_U)) == (PTE_V | PTE_U)) {
+      pin = rmap_for(PTE2PA(source));
+      pin->pins++;
     }
-    if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if ((flags & PTE_U) && rmap_temporarily_pin(pa) < 0)
-      goto err;
-    if ((mem = user_kalloc()) == 0) {
-      if (flags & PTE_U)
-        rmap_unpin(pa);
-      goto err;
-    }
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
-      if (flags & PTE_U)
-        rmap_unpin(pa);
-      goto err;
-    }
-    if (flags & PTE_U)
-      rmap_unpin(pa);
+    void *mem = user_kalloc(0);
+    if (pin)
+      pin->pins--;
+    if (!mem)
+      goto fail;
+    if (source & PTE_SWAP)
+      swap_in(PTE_SWAP_SLOT(source), mem);
+    else
+      memmove(mem, (void *)PTE2PA(source), PGSIZE);
+    map_user_page(new, va, dst, (uint64)mem, PTE_FLAGS(source) & ~PTE_SWAP);
   }
+  releasesleep(&vm_lock);
   return 0;
 
-err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
+fail:
+  uvmunmap(new, 0, va / PGSIZE, 1);
+  releasesleep(&vm_lock);
   return -1;
 }
 
-// mark a PTE invalid for user access.
-// used by exec for the user stack guard page.
 void
 uvmclear(pagetable_t pagetable, uint64 va)
 {
-  pte_t *pte;
-
-  pte = walk(pagetable, va, 0);
-
-  if (pte == 0)
+  acquiresleep(&vm_lock);
+  pte_t *pte = walk(pagetable, va, 0, 0);
+  if (!pte || !*pte)
     panic("uvmclear");
-
-  if (*pte & PTE_U) {
-    rmap_pin(PTE2PA(*pte));
-  }
-
+  if ((*pte & (PTE_V | PTE_U)) == (PTE_V | PTE_U))
+    rmap_remove(PTE2PA(*pte));
   *pte &= ~PTE_U;
+  releasesleep(&vm_lock);
 }
 
-// Copy from kernel to user.
-// Copy len bytes from src to virtual address dstva in a given page table.
-// Return 0 on success, -1 on error.
+// Resolve a user access. Only a missing page within the process size can be
+// allocated lazily. A swapped PTE retains the original access permissions.
+static pte_t *
+user_pte(pagetable_t pagetable, uint64 sz, uint64 addr, int access, int fault)
+{
+  if (addr >= MAXVA)
+    return 0;
+  uint64 va = PGROUNDDOWN(addr);
+  pte_t *pte = walk(pagetable, va, 0, 0);
+  if (pte && (*pte & PTE_V))
+    return !fault && (*pte & (PTE_U | access)) == (PTE_U | access) ? pte : 0;
+  if (addr >= sz)
+    return 0;
+
+  if (pte && (*pte & PTE_SWAP)) {
+    int flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);
+    if ((flags & (PTE_U | access)) != (PTE_U | access))
+      return 0;
+    uint slot = PTE_SWAP_SLOT(*pte);
+    void *mem = alloc_user_frame(pagetable, va, 1);
+    if (!mem)
+      return 0;
+    swap_in(slot, mem);
+    map_user_page(pagetable, va, pte, (uint64)mem, flags);
+    swap_free(slot);
+    swap_record_page_fault();
+    struct proc *p = myproc();
+    if (pagetable == p->pagetable && va >= p->swap_limit_start &&
+        va < p->swap_limit_end)
+      p->swap_region_faults++;
+    return pte;
+  }
+
+  // Lazy heap pages are readable and writable.
+  if (access & PTE_X)
+    return 0;
+  if (!pte)
+    pte = walk(pagetable, va, 1, 1);
+  void *mem = pte ? alloc_user_frame(pagetable, va, 0) : 0;
+  if (!mem)
+    return 0;
+  memset(mem, 0, PGSIZE);
+  map_user_page(pagetable, va, pte, (uint64)mem, PTE_U | PTE_R | PTE_W);
+  return pte;
+}
+
+uint64
+vmfault(pagetable_t pagetable, uint64 sz, uint64 va, int access)
+{
+  acquiresleep(&vm_lock);
+  pte_t *pte = user_pte(pagetable, sz, va, access, 1);
+  uint64 pa = pte ? PTE2PA(*pte) : 0;
+  releasesleep(&vm_lock);
+  return pa;
+}
+
+// Pin across a kernel operation that needs a direct pointer, such as pipe I/O
+// under a spinlock or loading an ELF segment from the filesystem.
+uint64
+uvmpin(pagetable_t pagetable, uint64 sz, uint64 addr, int access)
+{
+  uint64 pa = 0;
+  acquiresleep(&vm_lock);
+  pte_t *pte = user_pte(pagetable, sz, addr, access, 0);
+  if (pte) {
+    *pte |= PTE_A;
+    pa = PTE2PA(*pte);
+    rmap_for(pa)->pins++;
+  }
+  releasesleep(&vm_lock);
+  return pa;
+}
+
+void
+uvmunpin(uint64 pa)
+{
+  acquiresleep(&vm_lock);
+  struct rmap_entry *frame = rmap_for(pa);
+  if (!frame->pins)
+    panic("uvmunpin");
+  frame->pins--;
+  releasesleep(&vm_lock);
+}
+
 int
 copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
 {
-  uint64 n, va0, pa0;
-  pte_t *pte;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(dstva);
-    if (va0 >= MAXVA)
+  while (len) {
+    uint64 pa = uvmpin(pagetable, psz, dstva, PTE_W);
+    if (!pa)
       return -1;
-
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 0)) == 0) {
-        return -1;
-      }
-    }
-
-    pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
-      return -1;
-
-    n = PGSIZE - (dstva - va0);
+    uint64 offset = dstva % PGSIZE;
+    uint64 n = PGSIZE - offset;
     if (n > len)
       n = len;
-    memmove((void *)(pa0 + (dstva - va0)), src, n);
-
+    memmove((void *)(pa + offset), src, n);
+    uvmunpin(pa);
     len -= n;
     src += n;
-    dstva = va0 + PGSIZE;
+    dstva += n;
   }
   return 0;
 }
 
-// Copy from user to kernel.
-// Copy len bytes to dst from virtual address srcva in a given page table.
-// Return 0 on success, -1 on error.
 int
 copyin(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva, uint64 len)
 {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
-    }
-    n = PGSIZE - (srcva - va0);
+  while (len) {
+    uint64 pa = uvmpin(pagetable, psz, srcva, PTE_R);
+    if (!pa)
+      return -1;
+    uint64 offset = srcva % PGSIZE;
+    uint64 n = PGSIZE - offset;
     if (n > len)
       n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
+    memmove(dst, (void *)(pa + offset), n);
+    uvmunpin(pa);
     len -= n;
     dst += n;
-    srcva = va0 + PGSIZE;
+    srcva += n;
   }
   return 0;
 }
 
-// Copy a null-terminated string from user to kernel.
-// Copy bytes to dst from virtual address srcva in a given page table,
-// until a '\0', or max.
-// Return 0 on success, -1 on error.
 int
 copyinstr(pagetable_t pagetable, uint64 psz, char *dst, uint64 srcva,
           uint64 max)
 {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 1)) == 0) {
-        return -1;
-      }
-    }
-    n = PGSIZE - (srcva - va0);
+  while (max) {
+    uint64 pa = uvmpin(pagetable, psz, srcva, PTE_R);
+    if (!pa)
+      return -1;
+    uint64 offset = srcva % PGSIZE;
+    const char *src = (const char *)(pa + offset);
+    uint64 n = PGSIZE - offset;
     if (n > max)
       n = max;
 
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
+    for (uint64 i = 0; i < n; i++) {
+      *dst++ = src[i];
+      if (src[i] == 0) {
+        uvmunpin(pa);
+        return 0;
       }
-      --n;
-      --max;
-      p++;
-      dst++;
     }
-
-    srcva = va0 + PGSIZE;
+    uvmunpin(pa);
+    max -= n;
+    srcva += n;
   }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
-}
-
-int
-swap_evict_one(void)
-{
-  uint64 pa, va;
-  pagetable_t pagetable;
-  pte_t *pte;
-  uint flags;
-  int slot;
-
-  if (rmap_reserve_victim(&pa, &pagetable, &va) < 0) {
-    return -1;
-  }
-
-  pte = walk(pagetable, va, 0);
-  if (pte == 0 || (*pte & PTE_V) == 0 || PTE2PA(*pte) != pa) {
-    rmap_release_victim(pa);
-    return -1;
-  }
-
-  slot = swap_alloc();
-  if (slot < 0) {
-    rmap_release_victim(pa);
-    return -1;
-  }
-
-  flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);
-  swap_out((uint)slot, (void *)pa);
-  if (swap_page_record((uint)slot, pagetable, va) < 0) {
-    swap_free((uint)slot);
-    rmap_release_victim(pa);
-    return -1;
-  }
-  *pte = PTE_MAKE_SWAP((uint)slot, flags);
-  sfence_vma();
-  kfree((void *)pa);
-  return 0;
-}
-
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
-{
-  pte_t *pte;
-  uint64 mem;
-  uint flags;
-  uint slot;
-
-  if (va >= psz)
-    return 0;
-  va = PGROUNDDOWN(va);
-  pte = walk(pagetable, va, 0);
-  if (pte != 0 && (*pte & PTE_SWAP)) {
-    slot = PTE_SWAP_SLOT(*pte);
-    if (!swap_page_matches(slot, pagetable, va))
-      return 0;
-
-    flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);
-    mem = (uint64)user_kalloc();
-    if (mem == 0)
-      return 0;
-
-    swap_in(slot, (void *)mem);
-    *pte = PA2PTE(mem) | flags | PTE_V;
-    if (rmap_register(mem, pagetable, va) < 0) {
-      *pte = PTE_MAKE_SWAP(slot, flags);
-      kfree((void *)mem);
-      return 0;
-    }
-    swap_page_remove(slot);
-    swap_free(slot);
-    swap_record_page_fault();
-    sfence_vma();
-    return mem;
-  }
-  if (pte == 0) {
-    pte = walk(pagetable, va, 1);
-    if (pte == 0 && swap_evict_one() == 0)
-      pte = walk(pagetable, va, 1);
-    if (pte == 0)
-      return 0;
-  }
-  if (*pte & PTE_V) {
-    return 0;
-  }
-  mem = (uint64)user_kalloc();
-  if (mem == 0)
-    return 0;
-  memset((void *)mem, 0, PGSIZE);
-  if (mappages(pagetable, va, PGSIZE, mem, PTE_W | PTE_U | PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
-  }
-  return mem;
-}
-
-int
-ismapped(pagetable_t pagetable, uint64 va)
-{
-  pte_t *pte = walk(pagetable, va, 0);
-  if (pte == 0) {
-    return 0;
-  }
-  if (*pte & PTE_V) {
-    return 1;
-  }
-  return 0;
+  return -1;
 }

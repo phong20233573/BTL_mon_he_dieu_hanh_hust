@@ -2,8 +2,8 @@
 #include "kernel/swap.h"
 #include "user/user.h"
 
-#define PGSIZE 4096
-#define TEST_SIZE (80 * 1024 * 1024)
+#define PGSIZE         4096
+#define TEST_SIZE      (80 * 1024 * 1024)
 #define WORDS_PER_PAGE (PGSIZE / sizeof(uint))
 
 static uint

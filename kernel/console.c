@@ -87,19 +87,16 @@ consolewrite(int user_src, uint64 src, int n)
 int
 consoleread(int user_dst, uint64 dst, int n)
 {
-  uint target;
-  int c;
-  char cbuf;
+  int copied = 0;
+  uint64 pa = 0, pinned_va = 0;
+  struct proc *p = myproc();
 
-  target = n;
   acquire(&cons.lock);
-  while (n > 0) {
-    // wait until interrupt handler has put some
-    // input into cons.buffer.
+  while (copied < n) {
     while (cons.r == cons.w) {
-      if (killed(myproc())) {
-        release(&cons.lock);
-        return -1;
+      if (killed(p)) {
+        copied = -1;
+        goto done;
       }
       sleep_prepare(&cons.r);
       release(&cons.lock);
@@ -107,34 +104,41 @@ consoleread(int user_dst, uint64 dst, int n)
       acquire(&cons.lock);
     }
 
-    c = cons.buf[cons.r++ % INPUT_BUF_SIZE];
-
-    if (c == C('D')) { // end-of-file
-      if (n < target) {
-        // Save ^D for next time, to make sure
-        // caller gets a 0-byte result.
-        cons.r--;
-      }
+    char c = cons.buf[cons.r % INPUT_BUF_SIZE];
+    if (c == C('D')) {
+      if (copied == 0)
+        cons.r++;
       break;
     }
 
-    // copy the input byte to the user-space buffer.
-    cbuf = c;
-    if (either_copyout(user_dst, dst, &cbuf, 1) == -1)
-      break;
+    if (user_dst && (!pa || PGROUNDDOWN(dst) != pinned_va)) {
+      release(&cons.lock);
+      if (pa)
+        uvmunpin(pa);
+      pa = uvmpin(p->pagetable, p->sz, dst, PTE_W);
+      pinned_va = PGROUNDDOWN(dst);
+      acquire(&cons.lock);
+      if (!pa)
+        break;
+      continue;
+    }
 
+    cons.r++;
+    if (user_dst)
+      *(char *)(pa + dst % PGSIZE) = c;
+    else
+      *(char *)dst = c;
     dst++;
-    --n;
-
-    if (c == '\n') {
-      // a whole line has arrived, return to
-      // the user-level read().
+    copied++;
+    if (c == '\n')
       break;
-    }
   }
-  release(&cons.lock);
 
-  return target - n;
+done:
+  release(&cons.lock);
+  if (pa)
+    uvmunpin(pa);
+  return copied;
 }
 
 //

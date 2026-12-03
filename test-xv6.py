@@ -7,8 +7,22 @@
 # ./test-xv6.py -q usertests (runs the quick tests of usertests)
 # ./test-xv6.py crash  (runs the crash tests)
 # ./test-xv6.py log (runs the log crash test)
+# ./test-xv6.py swap (runs swap regression tests)
+# ./test-xv6.py swapbench --repeats 5 --csv docs/swap-results.csv (measures both policies)
 
-import argparse, os, inspect, re, signal, subprocess, sys, time
+import argparse
+import csv
+import inspect
+import os
+from pathlib import Path
+import re
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
 from subprocess import run
 
 sys.stdout.reconfigure(line_buffering=True)
@@ -16,45 +30,55 @@ sys.stdout.reconfigure(line_buffering=True)
 parser = argparse.ArgumentParser()
 parser.add_argument('testrex', help="test name or regular expression")
 parser.add_argument("-q", action='store_true', help="usertests quick")
+parser.add_argument("--csv", help="write raw swap benchmark results to this file")
+parser.add_argument("--summary", help="write mean and spread per benchmark configuration")
+parser.add_argument("--repeats", type=int, default=1, help="benchmark runs per configuration")
+parser.add_argument("--stress-runs", type=int, default=10,
+                    help="concurrent swap tests per CPU configuration")
 args = parser.parse_args()
+if args.repeats < 1 or args.stress_runs < 1:
+    parser.error("repetition counts must be positive")
 
-class QEMU(object):
+class QEMU:
+    fs_image = None
+    make_images = []
 
-    def __init__(self, reset=False):
+    def __init__(self, reset=False, cpus=None):
         if reset:
             self.build_xv6()
             self.reset_fs()
-        q = ["make", "qemu"]
+        q = ["make", *self.make_images]
+        if cpus is not None:
+            q.append(f"CPUS={cpus}")
+        q.append("qemu")
         self.proc = subprocess.Popen(q, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT)
+                                      stderr=subprocess.STDOUT,
+                                      start_new_session=True)
         os.set_blocking(self.proc.stdout.fileno(), False)
         self.output = ""
         self.outbytes = bytearray()
         self.reported = 0
-        time.sleep(1)
+        self.monitor(r"^\$ ", timeout=45)
 
     def reset_fs(self):
-        try:
-            run(["rm", "-f", "fs.img"], check=True)
-            run(["make", "fs.img"], check=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed with exit code {e.returncode}")
+        self.fs_image.unlink(missing_ok=True)
+        run(["make", *self.make_images, str(self.fs_image)], check=True)
 
     def build_xv6(self):
-        try:
-            run(["make", "kernel/kernel"], check=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed with exit code {e.returncode}")
+        run(["make", "kernel/kernel"], check=True)
 
     def save_output(self):
-      try:
-        with open("test-xv6.out", "w") as f:
-            f.write(self.output)
-            f.close()
-      except OSError as e:
-        print("Provided a bad results path. Error:", e)     
-        
+        try:
+            Path("test-xv6.out").write_text(self.output)
+        except OSError as error:
+            print("Could not save QEMU output:", error)
+
+    def clear_output(self):
+        self.outbytes.clear()
+        self.output = ""
+        self.reported = 0
+
     def cmd(self, c):
         if isinstance(c, str):
             c = c.encode('utf-8')
@@ -71,7 +95,12 @@ class QEMU(object):
         os.kill(kids[0], signal.SIGKILL)
 
     def stop(self):
-        self.proc.terminate()
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            self.proc.wait(timeout=5)
 
     def read(self):
         while True:
@@ -89,6 +118,8 @@ class QEMU(object):
 
     def error(self, *regexps):
         print("FAIL: match failed", regexps)
+        for line in self.lines()[-12:]:
+            print(line)
         self.save_output()
         self.stop()
         sys.exit(1)
@@ -115,30 +146,34 @@ class QEMU(object):
                 print(line)
         self.reported = end
 
-    def monitor(self, *regexps, progress="", timeout):
-        deadline = time.time() + timeout
-        while True:
-            time.sleep(1)
-            timeleft = deadline - time.time()
-            if timeleft < 0:
-                self.error(*regexps)
+    def monitor(self, *regexps, progress="", reject=None, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             self.read()
             if progress:
                 self.progress(progress)
+            if re.search(r"panic:|SOME TESTS FAILED" +
+                         ("|" + reject if reject else ""), self.output):
+                self.error(*regexps)
             if self.match(*regexps, exit=False):
                 return
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.error(*regexps)
 
-def crash_log():
+def crash_log(delay):
     q = QEMU(True)
-    q.cmd("logstress f0 f1 f2 f3 f4 f5\n")
-    time.sleep(2)
-    q.crash()
-    q.stop()
+    try:
+        q.cmd("logstress f0 f1 f2 f3 f4 f5\n")
+        q.monitor(r"^logstress: writing$", timeout=30)
+        time.sleep(delay)
+        q.crash()
+    finally:
+        q.stop()
 
 def recover_log():
     q = QEMU()
-    time.sleep(2)
-    q.read()
     ok = q.match('^recovering', exit=False)
     if ok:
         q.cmd("ls\n")
@@ -167,10 +202,11 @@ def recover_orphan():
 
 def test_log():
     print("Test recovery of log")
+    # Exercise different points during the write workload. A fixed delay
+    # can miss every commit if QEMU finishes the workload before the crash.
     for i in range(20):
-        crash_log()
-        ok = recover_log()
-        if ok:
+        crash_log(0.01 + 0.013 * i)
+        if recover_log():
             print("OK")
             return
         print("log attempt ", i+1)
@@ -195,7 +231,8 @@ def test_crash():
     test_dorphan()
 
 def test_usertests(test=""):
-    timeout = 600
+    # execout exhausts RAM and swap repeatedly in the full suite.
+    timeout = 1200
     opt = ""
     if args.q:
         opt = " -q"
@@ -207,18 +244,185 @@ def test_usertests(test=""):
     q.monitor('^ALL TESTS PASSED', progress='test', timeout=timeout)
     q.stop()
 
-def main():
+def guest_case(q, command, expectation, timeout=120):
+    q.clear_output()
+    q.cmd(command + "\n")
+    q.monitor(expectation, progress=r"^\[(?:PASS|FAIL)\]",
+              reject=r"\[FAIL\]|swapbench: FAIL:", timeout=timeout)
+    match = next(line for line in q.lines() if re.match(expectation, line))
+    q.monitor(r"^\$ $", timeout=30)
+    return match
+
+
+def run_swap_command(command, expectation, timeout=120):
+    q = QEMU(True)
+    try:
+        return guest_case(q, command, expectation, timeout=timeout)
+    finally:
+        q.stop()
+
+
+def test_swap():
+    for command in ("api", "basic", "reuse", "pressure"):
+        run_swap_command("my_test " + command, r"^ALL MY_TESTS PASSED$")
+    run_swap_command("x2ram", r"^x2ram: PASS - 80 MiB verified with no swap-out$")
+    for frames, faults in ((3, 9), (4, 10)):
+        run_swap_command(f"swapbench belady {frames}",
+                         rf"^BELADY frames={frames} .* faults={faults}$")
+    measure_swap("fifo", "scan")
+    measure_swap("clock", "locality")
+
+
+def measure_swap(policy, workload):
+    expectation = rf"^SWAPBENCH {policy} {workload} 256(?: [0-9]+){{5}} [0-9A-F]{{16}}$"
+    line = run_swap_command(f"swapbench {policy} {workload}", expectation, timeout=180)
+    _, _, _, mib, refs, faults, swap_in, swap_out, used, checksum = line.split()
+    return {
+        "policy": policy, "workload": workload, "mib": int(mib),
+        "references": int(refs), "faults": int(faults), "swap_in": int(swap_in),
+        "swap_out": int(swap_out), "slots_in_use": int(used),
+        "checksum": checksum, "fault_rate_percent": f"{100 * int(faults) / int(refs):.4f}",
+    }
+
+
+def write_csv(path, rows):
+    with open(path, "w", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=rows[0], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def summarize_swap(rows):
+    summary = []
+    for workload in ("scan", "locality"):
+        for policy in ("fifo", "clock"):
+            group = [row for row in rows if row["policy"] == policy and row["workload"] == workload]
+            rates = [100 * int(row["faults"]) / int(row["references"]) for row in group]
+            row = {
+                "policy": policy, "workload": workload, "runs": len(group),
+                "mean_fault_rate_percent": f"{statistics.mean(rates):.4f}",
+                "stdev_percentage_points": f"{statistics.stdev(rates) if len(rates) > 1 else 0:.4f}",
+                "min_fault_rate_percent": f"{min(rates):.4f}",
+                "max_fault_rate_percent": f"{max(rates):.4f}",
+            }
+            for counter in ("faults", "swap_in", "swap_out"):
+                values = [int(sample[counter]) for sample in group]
+                row[f"mean_{counter}"] = f"{statistics.mean(values):.4f}"
+                row[f"stdev_{counter}"] = f"{statistics.stdev(values) if len(values) > 1 else 0:.4f}"
+            summary.append(row)
+    return summary
+
+
+def test_swapbench():
+    rows = [dict(measure_swap(policy, workload), run=sample)
+            for sample in range(1, args.repeats + 1)
+            for workload in ("scan", "locality") for policy in ("fifo", "clock")]
+    if len({row["checksum"] for row in rows}) != 1:
+        sys.exit("FAIL: the benchmark checksums differ")
+    if args.csv:
+        write_csv(args.csv, rows)
+    if args.summary:
+        write_csv(args.summary, summarize_swap(rows))
+
+
+def count_free_inodes(image):
+    # The on-disk superblock and dinode layout are defined in kernel/fs.h.
+    block_size = 1024
+    inode_size = 64
+    with image.open("rb") as disk:
+        disk.seek(block_size)
+        magic, _, _, inodes, _, _, inode_start, _ = struct.unpack("<8I", disk.read(32))
+        if magic != 0x10203040:
+            raise ValueError("invalid xv6 filesystem image")
+        disk.seek(inode_start * block_size)
+        entries = disk.read(inodes * inode_size)
+    return sum(struct.unpack_from("<H", entries, number * inode_size)[0] == 0
+               for number in range(1, inodes))
+
+
+def resource_snapshot(q):
+    guest_case(q, "sync", r"^\$ $")
+    line = guest_case(q, "my_test resources", r"^RESOURCES free_pages=\d+ used_slots=\d+$")
+    pages, slots = (int(arg.split("=")[1]) for arg in line.split()[1:])
+    return pages, slots, count_free_inodes(q.fs_image)
+
+
+def test_stress():
+    for cpus in (1, 4):
+        q = QEMU(True, cpus=cpus)
+        try:
+            before = resource_snapshot(q)
+            for sample in range(1, args.stress_runs + 1):
+                guest_case(q, "my_test concurrent", r"^ALL MY_TESTS PASSED$", timeout=180)
+                print(f"PASS concurrent swap CPUS={cpus} run={sample}")
+            after = resource_snapshot(q)
+            for name, start, end in zip(("free_pages", "used_slots", "free_inodes"), before, after):
+                print(f"CPUS={cpus} {name} before={start} after={end}")
+            # Evicting a live page exchanges a RAM frame for a swap slot.
+            # Compare the combined count to allow for a different residency.
+            if after[0] < before[0] or after[0] - after[1] != before[0] - before[1]:
+                q.error("FAIL: free pages or swap slots leaked")
+            if after[2] != before[2]:
+                q.error("FAIL: free inodes leaked")
+            print(f"PASS resource counts CPUS={cpus}")
+        finally:
+            q.stop()
+
+
+def grind_progress(output):
+    markers = "".join(re.findall(r"^[AB]+", output, re.M))
+    return markers.count("A"), markers.count("B")
+
+
+def test_grind():
+    for cpus in (1, 4):
+        q = QEMU(True, cpus=cpus)
+        try:
+            q.clear_output()
+            q.cmd("grind\n")
+            errors = r"grind:|panic:|^\$ $"
+            q.monitor(r"^[AB]{4,}", reject=errors, timeout=120)
+            before = grind_progress(q.output)
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                q.read()
+                if q.proc.poll() is not None or re.search(errors, q.output, re.M):
+                    q.error("stock grind continued without errors")
+            after = grind_progress(q.output)
+            progress = [end - start for start, end in zip(before, after)]
+            if min(progress) < 2:
+                q.error("both stock grind workers made progress")
+            print(f"PASS stock grind CPUS={cpus} A={progress[0]} B={progress[1]}")
+        finally:
+            q.stop()
+
+
+def test_project():
+    test_swap()
+    test_stress()
+    test_grind()
+    test_usertests()
+
+
+def run_tests():
     print(args)
-    rex = r'%s' % args.testrex
-    funcs = [(obj,name) for name,obj in inspect.getmembers(sys.modules[__name__]) 
-                     if (inspect.isfunction(obj) and 
-                         name.startswith('test'))]
-    none = True
-    for (f,n) in funcs:
-        if re.search(rex, n):
-            none = False
-            f()
-    if none:
+    exact = globals().get("test_" + args.testrex)
+    if inspect.isfunction(exact):
+        exact()
+        return
+    rex = args.testrex
+    tests = [test for name, test in inspect.getmembers(sys.modules[__name__])
+             if name.startswith("test_") and inspect.isfunction(test) and re.search(rex, name)]
+    if tests:
+        for test in tests:
+            test()
+    else:
         test_usertests(test=args.testrex)
 
-main()
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="xv6-test-", dir="/tmp") as temp:
+        QEMU.fs_image = Path(temp) / "fs.img"
+        QEMU.make_images = [f"FS_IMAGE={QEMU.fs_image}", f"SWAP_IMAGE={temp}/swap.img"]
+        run_tests()

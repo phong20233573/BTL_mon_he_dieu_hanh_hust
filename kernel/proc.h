@@ -93,8 +93,12 @@ struct proc {
   struct proc *parent; // Parent process
 
   // these are private to the process, so p->lock need not be held.
-  uint64 kstack;               // Virtual address of kernel stack
-  uint64 sz;                   // Size of process memory (bytes)
+  uint64 kstack; // Virtual address of kernel stack
+  uint64 sz;     // Size of process memory (bytes)
+  uint64 swap_limit_start;
+  uint64 swap_limit_end;
+  uint64 swap_region_faults;
+  int swap_limit_frames;       // Optional resident limit for a heap range
   pagetable_t pagetable;       // User page table
   struct trapframe *trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process

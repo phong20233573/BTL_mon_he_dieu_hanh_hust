@@ -1,444 +1,299 @@
 #include "kernel/types.h"
-#include "kernel/stat.h"
 #include "kernel/swap.h"
 #include "user/user.h"
 
-#define PGSIZE 4096
+#define PGSIZE         4096
 #define WORDS_PER_PAGE (PGSIZE / sizeof(uint))
+#define PRESSURE_PAGES (132 * 1024 * 1024 / PGSIZE)
 
-static int fail_count = 0;
-
-void
-check(char *test_name, int condition)
-{
-  if (condition) {
-    printf("[PASS] %s\n", test_name);
-  } else {
-    printf("[FAIL] %s\n", test_name);
-    fail_count++;
-  }
-}
-//--------------------------------------------Khởi tạo trước các hàm phụ trợ cho các kịch bản test----------------------------------------------------------------------------------
-static uint
-make_pattern(int page, int word)
-{
-  return 0xA5A50000U ^
-         ((uint)page * 2654435761U) ^
-         ((uint)word * 2246822519U);
-} // Tạo mẫu dữ liệu giả lập dựa trên số trang và số từ trong trang. Mẫu này được sử dụng để kiểm tra tính toàn vẹn của dữ liệu khi đọc/ghi vào bộ nhớ ảo.
 static void
-write_page(char *base, int page)
+check(char *name, int condition)
 {
-  volatile uint *ptr =
-      (volatile uint *)(base + page * PGSIZE);
+  printf("[%s] %s\n", condition ? "PASS" : "FAIL", name);
+  if (!condition)
+    exit(1);
+}
 
-  for (int j = 0; j < WORDS_PER_PAGE; j++) {
-    ptr[j] = make_pattern(page, j);
+static uint
+pattern(int page, int word)
+{
+  return 0xa5a50000U ^ ((uint)page * 2654435761U) ^ ((uint)word * 2246822519U);
+}
+
+static struct swap_stat
+get_stats(void)
+{
+  struct swap_stat stats;
+  if (swap_stats(&stats) < 0)
+    check("read swap statistics", 0);
+  return stats;
+}
+
+static volatile uint *
+page_at(char *base, int page)
+{
+  return (volatile uint *)(base + (uint64)page * PGSIZE);
+}
+
+static char *
+allocate_and_fill(int pages)
+{
+  char *base = sbrk(pages * PGSIZE);
+  check("allocate requested pages", base != (char *)-1);
+  for (int page = 0; page < pages; page++) {
+    volatile uint *data = page_at(base, page);
+    for (uint word = 0; word < WORDS_PER_PAGE; word++)
+      data[word] = pattern(page, word);
   }
-}// Ghi dữ liệu giả lập vào một trang cụ thể trong vùng nhớ ảo. Mỗi từ trong trang được ghi bằng mẫu dữ liệu được tạo ra từ hàm make_pattern.
-//page là số trang (0..N-1) và base là địa chỉ cơ sở của vùng nhớ ảo.
-/* 
--1 frame vật lý(hay là page ở hàm trên) = 4096 bytes = 1024 words = 1024 * 4 bytes
--nếu ta gọi write_page(base,2) thì hàm sẽ ghi dữ liệu giả lập vào frame số 2(ghi đầy)
--volatitle nghĩa là dữ liệu có thể thay đổi bất cứ lúc nào, nên trình biên dịch sẽ không tối ưu hóa việc truy cập vào con trỏ ptr, đảm bảo rằng mỗi lần truy cập sẽ thực sự đọc/ghi vào bộ nhớ.
-*/
+  return base;
+}
+
 static int
 verify_page(char *base, int page)
 {
-  volatile uint *ptr =
-      (volatile uint *)(base + page * PGSIZE);
-
-  for (int j = 0; j < WORDS_PER_PAGE; j++) {
-    uint expected = make_pattern(page, j);
-    uint actual = ptr[j];
-
-    if (actual != expected) {
-      printf("[DATA ERROR] Page=%d Word=%d\n", page, j);
-      printf("Expected=%x Actual=%x\n", expected, actual);
+  volatile uint *data = page_at(base, page);
+  for (uint word = 0; word < WORDS_PER_PAGE; word++) {
+    uint expected = pattern(page, word);
+    uint actual = data[word];
+    if (expected != actual) {
+      printf("page %d word %u: expected %x, got %x\n", page, word, expected,
+             actual);
       return 0;
     }
   }
-
-  return 1;
-}// Kiểm tra tính toàn vẹn của dữ liệu trong một trang cụ thể trong vùng nhớ ảo. So sánh từng từ trong trang với mẫu dữ liệu dự kiến được tạo ra từ hàm make_pattern. Nếu tất cả các từ khớp, trả về 1 (thành công), nếu có sự khác biệt, in ra thông báo lỗi và trả về 0 (thất bại).
-
-static int
-get_swap_stats(struct swap_stat *st)
-{
-  if (swap_stats(st) < 0) {
-    printf("[ERROR] swap_stats failed\n");
-    return 0;
-  }
-
   return 1;
 }
-// static void
-// print_swap_stats(struct swap_stat *st)
-// {
-//   printf("Page faults : %d\n", (int)st->page_faults);
-//   printf("Swap out    : %d\n", (int)st->swap_out_count);
-//   printf("Swap in     : %d\n", (int)st->swap_in_count);
-//   printf("Used slots  : %d\n", (int)st->used_slots);
-// }
-//------------------- Các kịch bản test ------------------------------------------------------------------------------------------------
+
 static void
-test_basic_memory(int npages)
+test_api(void)
 {
-    printf("\n=== TEST 1: BASIC MEMORY ===\n");
-
-    // 1. Calculate the requested memory size.
-    int bytes = npages * PGSIZE;
-
-    printf("[TEST 1] Requesting %d pages (%d bytes)\n",
-           npages, bytes);
-
-    // 2. Allocate memory using sbrk().
-    char *base = sbrk(bytes);
-
-    if (base == (char *)-1) {
-        check("TC1.1: Memory allocation", 0);
-        return;
-    }
-
-    printf("[TEST 1] Allocated at VA=%p\n", base);
-
-    check("TC1.1: Memory allocation", 1);
-
-    // 3. Write different data to every page.
-    printf("[TEST 1] Writing data...\n");
-
-    for (int i = 0; i < npages; i++) {
-
-        volatile uint *ptr =
-            (volatile uint *)(base + i * PGSIZE);
-
-        for (int j = 0; j < WORDS_PER_PAGE; j++) {
-            ptr[j] = make_pattern(i, j);
-        }
-    }
-
-    check("TC1.2: Write data to all pages", 1);
-
-    // 4. Read and verify all pages.
-    printf("[TEST 1] Verifying data...\n");
-
-    int valid = 1;
-
-    for (int i = 0; i < npages; i++) {
-
-        volatile uint *ptr =
-            (volatile uint *)(base + i * PGSIZE);
-
-        for (int j = 0; j < WORDS_PER_PAGE; j++) {
-
-            uint expected = make_pattern(i, j);
-            uint actual = ptr[j];
-
-            if (actual != expected) {
-
-                printf("[DATA ERROR] Page=%d Word=%d\n",
-                       i, j);
-
-                printf("Expected=%x Actual=%x\n",
-                       expected, actual);
-
-                valid = 0;
-                break;
-            }
-        }
-
-        if (!valid)
-            break;
-    }
-
-    check("TC1.3: Read and verify all pages", valid);
-
-    printf("=== END TEST 1 ===\n");
-}
-
-static int
-allocate_and_fill(int npages, char **base_out)
-{
-  char *cur = sbrk(0);
-
-  if (cur == (char *)-1)
-    return -1;
-
-  // Align heap break to a page boundary.
-  uint64 addr = (uint64)cur;
-  uint64 aligned =
-      (addr + PGSIZE - 1) & ~((uint64)PGSIZE - 1);
-
-  if (aligned != addr) {
-    int padding = (int)(aligned - addr);
-
-    if (sbrk(padding) == (char *)-1)
-      return -1;
-  }
-
-  char *base = sbrk(0);
-
-  if (base == (char *)-1)
-    return -1;
-
-  *base_out = base;
-
-  for (int i = 0; i < npages; i++) {
-
-    char *page_addr = sbrk(PGSIZE);
-
-    if (page_addr == (char *)-1) {
-      printf("[ALLOC] Failed at page %d\n", i);
-      return i;
-    }
-
-    // Check that allocation is page-aligned
-    // and follows the expected address sequence.
-    if ((uint64)page_addr !=
-        (uint64)base + (uint64)i * PGSIZE) {
-      printf("[ALLOC] Unexpected address at page %d\n", i);
-      return i;
-    }
-
-    write_page(base, i);
-  }
-
-  return npages;
-}
-static void
-test_swap_out(int npages)
-{
-  struct swap_stat before, after;
-  char *base = 0;
-
-  printf("\n=== TEST 2: SWAP OUT ===\n");
-
-  if (!get_swap_stats(&before)) {
-    check("TC2: Read stats before", 0);
-    return;
-  }
-
-  int allocated = allocate_and_fill(npages, &base);
-
-  if (!get_swap_stats(&after)) {
-    check("TC2: Read stats after", 0);
-    return;
-  }
-
-  check("TC2.1: Allocate requested pages",
-        allocated == npages);
-
-  check("TC2.2: Swap-out occurred",
-        after.swap_out_count > before.swap_out_count);
-
-  printf("[BEFORE] Swap out=%d, Used slots=%d\n",
-         (int)before.swap_out_count,
-         (int)before.used_slots);
-
-  printf("[AFTER] Swap out=%d, Used slots=%d\n",
-         (int)after.swap_out_count,
-         (int)after.used_slots);
+  struct swap_stat initial = get_stats();
+  check("valid swap_stats pointer", 1);
+  check("set Clock policy", swap_policy(POLICY_CLOCK) == 0);
+  struct swap_stat clock = get_stats();
+  check("Clock and reset counters",
+        clock.current_policy == POLICY_CLOCK && clock.page_faults == 0 &&
+          clock.swap_out_count == 0 && clock.swap_in_count == 0);
+  check("reject unsupported policies",
+        swap_policy(-1) == -1 && swap_policy(2) == -1 && swap_policy(99) == -1);
+  check("reject invalid stats pointers",
+        swap_stats(0) == -1 &&
+          swap_stats((struct swap_stat *)0x80000000L) == -1 &&
+          swap_stats((struct swap_stat *)0x3FFFFFFFFFL) == -1);
+  char *base = sbrklazy(2 * PGSIZE);
+  check("reserve range for swap_limit", base != (char *)-1);
+  check("reject misaligned swap_limit", swap_limit(base + 1, 1, 1) == -1);
+  check("reject range beyond heap", swap_limit(base, 3, 0) == -1);
+  check("reject negative frame limit", swap_limit(base, 2, -1) == -1);
+  check("reject frame limit larger than range", swap_limit(base, 2, 3) == -1);
+  check("set valid frame limit", swap_limit(base, 2, 1) == 0);
+  *page_at(base, 0) = pattern(0, 0);
+  check("reject limit on a resident range", swap_limit(base, 2, 1) == -1);
+  check("disable frame limit", swap_limit(0, 0, 0) == 0);
+  check("release range for swap_limit", sbrk(-2 * PGSIZE) != (char *)-1);
+  check("restore original policy", swap_policy(initial.current_policy) == 0);
 }
 
 static void
-test_swap_in(int npages)
+test_memory(int pages, char *mode)
 {
-  struct swap_stat before, after_out, after_in;
-  char *base = 0;
+  int basic = strcmp(mode, "basic") == 0;
+  struct swap_stat before = get_stats();
+  char *base = allocate_and_fill(pages);
+  struct swap_stat filled = get_stats();
 
-  printf("\n=== TEST 3: SWAP IN ===\n");
+  if (!basic) {
+    check("swap-out occurred", filled.swap_out_count > before.swap_out_count);
+    if (strcmp(mode, "out") == 0)
+      return;
+  }
 
-  if (!get_swap_stats(&before))
-    return;
-
-  int allocated = allocate_and_fill(npages, &base);
-
-  if (!get_swap_stats(&after_out))
-    return;
-
-  check("TC3.1: Pressure caused swap-out",
-        allocated == npages &&
-        after_out.swap_out_count > before.swap_out_count);
-
-  if (allocated != npages)
-    return;
-
-  /*
-   * Read the earlier allocated pages first.
-   * Under FIFO they are among the older candidate pages.
-   */
-  int valid = 1;
-  int test_pages = npages < 16 ? npages : 16;
-
-  for (int i = 0; i < test_pages; i++) {
-    if (!verify_page(base, i)) {
-      valid = 0;
+  int last = pages - 1;
+  if (strcmp(mode, "in") == 0 && pages > 16)
+    last = 15;
+  int intact = 1;
+  for (int page = last; page >= 0; page--) {
+    if (!verify_page(base, page)) {
+      intact = 0;
       break;
     }
   }
-
-  check("TC3.2: Read previous page data", valid);
-
-  if (!get_swap_stats(&after_in))
-    return;
-
-  check("TC3.3: Swap-in occurred",
-        after_in.swap_in_count > after_out.swap_in_count);
-
-  printf("[SWAP-IN] Before=%d After=%d\n",
-         (int)after_out.swap_in_count,
-         (int)after_in.swap_in_count);
-}
-void test_api(){
-struct swap_stat st;
-  int ret;
-
-  printf("=== BAT DAU KIEM THU TUAN 1: SYSCALL INTERFACE ===\n");
-
-  // TC1: Đọc dữ liệu giả lập ban đầu bằng con trỏ hợp lệ (&st)
-  ret = swap_stats(&st);
-  printf(
-    " -> Du lieu doc tu Kernel: policy=%d, faults=%d, out=%d, in=%d, slots=%d\n",
-    st.current_policy, (int)st.page_faults, (int)st.swap_out_count,
-    (int)st.swap_in_count, (int)st.used_slots);
-  check("TC1: swap_stats(&st) voi con tro hop le",
-      ret == 0 && st.page_faults == 0);
-
-  // TC2: Chuyển thuật toán hợp lệ sang CLOCK (1) và kiểm tra bộ đếm đã reset về 0
-  ret = swap_policy(POLICY_CLOCK);
-  swap_stats(&st);
-  check("TC2: swap_policy(POLICY_CLOCK) cap nhat & reset bo dem",
-        ret == 0 && st.current_policy == POLICY_CLOCK && st.page_faults == 0);
-
-  // TC3: Truyền mã thuật toán sai (ngoài khoảng 0..3)
-  int ret_neg = swap_policy(-1);
-  int ret_high = swap_policy(99);
-  check("TC3: Tu choi ma thuat toan khong hop le (-1 va 99)",
-        ret_neg == -1 && ret_high == -1);
-
-  // TC4: Truyền con trỏ NULL (0x0) vào swap_stats
-  ret = swap_stats((struct swap_stat *)0x0);
-  check("TC4: Bat loi con tro NULL (0x0) an toan", ret == -1);
-
-  // TC5: Truyền địa chỉ vùng nhớ Kernel (0x80000000) và địa chỉ chưa cấp phát
-  int ret_kern = swap_stats((struct swap_stat *)0x80000000L);
-  int ret_unmap = swap_stats((struct swap_stat *)0x3FFFFFFFFFL);
-  check("TC5: Chan truy cap dia chi Kernel & dia chi chua anh xa",
-        ret_kern == -1 && ret_unmap == -1);
-}
-static int
-verify_all_pages_reverse(char *base, int npages)
-{
-  for (int i = npages - 1; i >= 0; i--) {
-
-    if (!verify_page(base, i)) {
-      printf("[DATA ERROR] Page %d corrupted\n", i);
-      return 0;
-    }
+  check("page contents preserved", intact);
+  if (!basic) {
+    struct swap_stat readback = get_stats();
+    check("swap-in occurred", readback.swap_in_count > filled.swap_in_count);
   }
-
-  return 1;
 }
+
 static void
-test_data_integrity(int npages)
+test_reuse(int pages)
 {
-  struct swap_stat before, after_out, after_in;
-  char *base = 0;
+  char *heap = sbrk(0);
+  int padding = (-(uint64)heap) % PGSIZE;
+  check("align lazy test range", sbrklazy(padding) != (char *)-1);
+  struct swap_stat before = get_stats();
+  for (int run = 0; run < 2; run++) {
+    char *base = sbrklazy(pages * PGSIZE);
+    check("reserve lazy test range", base != (char *)-1);
+    check("limit residency to two frames", swap_limit(base, pages, 2) == 0);
 
-  printf("\n=== TEST 4: DATA INTEGRITY ===\n");
-
-  if (!get_swap_stats(&before))
-    return;
-
-  int allocated = allocate_and_fill(npages, &base);
-
-  if (!get_swap_stats(&after_out))
-    return;
-
-  check("TC4.1: All pages allocated",
-        allocated == npages);
-
-  check("TC4.2: Swap-out occurred",
-        after_out.swap_out_count > before.swap_out_count);
-
-  if (allocated != npages)
-    return;
-
-  int valid = verify_all_pages_reverse(base, npages);
-
-  check("TC4.3: All page contents preserved", valid);
-
-  if (!get_swap_stats(&after_in))
-    return;
-
-  check("TC4.4: Swap-in occurred",
-        after_in.swap_in_count > after_out.swap_in_count);
+    // This small range evicts only its own pages, so system-wide slot
+    // counters measure its allocations without interference from the shell.
+    for (int page = 0; page < pages; page++)
+      *page_at(base, page) = pattern(page, 0);
+    struct swap_stat used = get_stats();
+    check("allocated swap slots",
+          used.used_slots == before.used_slots + pages - 2);
+    check("release heap", sbrk(-pages * PGSIZE) != (char *)-1);
+    struct swap_stat after = get_stats();
+    check("all test slots released", after.used_slots == before.used_slots);
+  }
 }
 
-
-
-
-
-
-
-
-
-
-//------------------------------------------------------------------------------------------------------------------------------
-int
-main(int argc, char *argv[])
+static void
+test_pressure(int pages)
 {
- 
-    if (argc < 2) {
-    printf("Usage:\n");
-    printf("my_test api\n");
-    printf("my_test basic <pages>\n");
-    printf("my_test out <pages>\n");
-    printf("my_test in <pages>\n");
-    printf("my_test integrity <pages>\n");
-    printf("my_test reuse <pages>\n");
+  check("select FIFO", swap_policy(POLICY_FIFO) == 0);
+  char *base = allocate_and_fill(pages);
+  struct swap_stat filled = get_stats();
+  check("pressure uses swap", filled.used_slots > 0);
+
+  int fds[2];
+  check("open pipe", pipe(fds) == 0);
+  check("write swapped source to pipe",
+        write(fds[1], base, sizeof(uint)) == sizeof(uint));
+  int received = read(fds[0], base + PGSIZE, sizeof(uint));
+  close(fds[0]);
+  close(fds[1]);
+  check("pipe transfers swapped user buffers",
+        received == sizeof(uint) && *page_at(base, 1) == pattern(0, 0));
+  *page_at(base, 1) = pattern(1, 0);
+
+  int pid = fork();
+  if (pid == 0)
+    exit(verify_page(base, 0) && verify_page(base, pages - 1) ? 42 : 1);
+  check("fork while swapping", pid > 0);
+  int *status = (int *)(base + 2 * PGSIZE);
+  check("wait copies child status into user page",
+        wait(status) == pid && *status == 42);
+  check("parent data survived fork", verify_page(base, pages - 1));
+}
+
+// Keep all four workers' allocations live together, then verify each
+// worker's private data while the other workers are accessing theirs.
+static void
+test_concurrent(void)
+{
+  enum { WORKERS = 4, PAGES = 40 * 1024 * 1024 / PGSIZE };
+  int ready[2], start[2];
+  check("open worker synchronization pipes",
+        pipe(ready) == 0 && pipe(start) == 0);
+  struct swap_stat before = get_stats();
+
+  for (int worker = 0; worker < WORKERS; worker++) {
+    int pid = fork();
+    if (pid == 0) {
+      close(ready[0]);
+      close(start[1]);
+      char *base = sbrklazy(PAGES * PGSIZE);
+      if (base == (char *)-1)
+        exit(1);
+      for (int page = 0; page < PAGES; page++)
+        *page_at(base, page) = pattern(worker * PAGES + page, 0);
+
+      if (write(ready[1], "r", 1) != 1)
+        exit(1);
+      close(ready[1]);
+      char token;
+      if (read(start[0], &token, 1) != 1)
+        exit(1);
+      close(start[0]);
+
+      for (int page = 0; page < PAGES; page++) {
+        if (*page_at(base, page) != pattern(worker * PAGES + page, 0))
+          exit(1);
+      }
+      exit(0);
+    }
+    check("start a concurrent worker", pid > 0);
+  }
+
+  close(ready[1]);
+  close(start[0]);
+  for (int worker = 0; worker < WORKERS; worker++) {
+    char token;
+    check("worker populated its 40 MiB region", read(ready[0], &token, 1) == 1);
+  }
+  close(ready[0]);
+  struct swap_stat filled = get_stats();
+  check("simultaneous allocations caused swap-out",
+        filled.swap_out_count > before.swap_out_count);
+  check("release all four workers",
+        write(start[1], "ssss", WORKERS) == WORKERS);
+  close(start[1]);
+  for (int worker = 0; worker < WORKERS; worker++) {
+    int status = -1;
+    check("worker data survived concurrent swapping",
+          wait(&status) > 0 && status == 0);
+  }
+  struct swap_stat finished = get_stats();
+  check("workers caused swap-in",
+        finished.swap_in_count > filled.swap_in_count);
+}
+
+static int
+parse_pages(char *arg)
+{
+  int pages = 0;
+  int max = 0x7fffffff / PGSIZE;
+  for (; *arg; arg++) {
+    int digit = *arg - '0';
+    if (digit < 0 || digit > 9 || pages > (max - digit) / 10)
+      return -1;
+    pages = pages * 10 + digit;
+  }
+  return pages;
+}
+
+int
+main(int argc, char **argv)
+{
+  if (argc < 2 || argc > 3) {
+    fprintf(
+      2,
+      "usage: my_test api|basic|out|in|integrity|reuse|pressure|concurrent|resources [pages]\n");
     exit(1);
   }
 
-  int npages = 8;
-
-  if (argc >= 3)
-    npages = atoi(argv[2]);
-
-  if (!strcmp(argv[1], "api")) {
-    // Chạy 5 test System Call hiện tại.
-    // Chuyển code kiểm thử cũ vào hàm test_api().
+  char *mode = argv[1];
+  if (strcmp(mode, "api") == 0) {
     test_api();
-  }
-  else if (npages <= 0) {
-    printf("[FAIL] Invalid page count\n");
-    exit(1);
-  }
-  else if (!strcmp(argv[1], "basic")) {
-    test_basic_memory(npages);
-  }
-  else if (!strcmp(argv[1], "out")) {
-    test_swap_out(npages);
-  }
-  else if (!strcmp(argv[1], "in")) {
-    test_swap_in(npages);
-  }
-  else if (!strcmp(argv[1], "integrity")) {
-    test_data_integrity(npages);
-  }
-  // else if (!strcmp(argv[1], "reuse")) {
-  //   test_slot_reuse(npages);
-  // }
-  else {
-    printf("[FAIL] Unknown test\n");
-    exit(1);
-  }
+  } else if (strcmp(mode, "concurrent") == 0) {
+    test_concurrent();
+  } else if (strcmp(mode, "resources") == 0) {
+    struct swap_stat stats = get_stats();
+    printf("RESOURCES free_pages=%lu used_slots=%lu\n", stats.free_pages,
+           stats.used_slots);
+  } else {
+    int basic = strcmp(mode, "basic") == 0;
+    int reuse = strcmp(mode, "reuse") == 0;
+    int pressure = strcmp(mode, "pressure") == 0;
+    int pages =
+      argc == 3 ? parse_pages(argv[2]) : (basic || reuse ? 8 : PRESSURE_PAGES);
+    if (pages < 1 || ((reuse || pressure) && pages < 3) ||
+        (reuse && pages > 1024))
+      check("invalid page count", 0);
 
-  if (fail_count == 0) {
-    printf("\nALL MY_TESTS PASSED\n");
-    exit(0);
+    if (reuse)
+      test_reuse(pages);
+    else if (pressure)
+      test_pressure(pages);
+    else if (basic || strcmp(mode, "out") == 0 || strcmp(mode, "in") == 0 ||
+             strcmp(mode, "integrity") == 0)
+      test_memory(pages, mode);
+    else
+      check("unknown test", 0);
   }
-
-  printf("\nMY_TEST FAILED: %d errors\n", fail_count);
-  exit(1);
+  printf("ALL MY_TESTS PASSED\n");
+  exit(0);
 }
