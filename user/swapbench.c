@@ -64,7 +64,7 @@ benchmark(int policy, char *policy_name, char *workload)
   uint pages = WORKLOAD_MIB * 1024 * 1024 / PAGE_SIZE;
   struct swap_stat stats;
 
-  // Both policies start with the same FIFO warmup and page contents.
+  // Every policy starts with the same FIFO warmup and page contents.
   if (swap_policy(POLICY_FIFO) < 0)
     fail("selecting warmup policy");
   char *heap = sbrk(0);
@@ -117,7 +117,8 @@ int
 main(int argc, char **argv)
 {
   if (argc != 3)
-    fail("usage: swapbench fifo|clock scan|locality, or swapbench belady 3|4");
+    fail(
+      "usage: swapbench fifo|clock|lru scan|locality, or swapbench belady 3|4");
   if (strcmp(argv[1], "belady") == 0) {
     if (strcmp(argv[2], "3") != 0 && strcmp(argv[2], "4") != 0)
       fail("Belady requires 3 or 4 frames");
@@ -129,6 +130,8 @@ main(int argc, char **argv)
     policy = POLICY_FIFO;
   else if (strcmp(argv[1], "clock") == 0)
     policy = POLICY_CLOCK;
+  else if (strcmp(argv[1], "lru") == 0)
+    policy = POLICY_LRU;
   else
     fail("unknown policy");
   if (strcmp(argv[2], "scan") != 0 && strcmp(argv[2], "locality") != 0)

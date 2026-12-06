@@ -74,8 +74,13 @@ test_api(void)
   check("Clock and reset counters",
         clock.current_policy == POLICY_CLOCK && clock.page_faults == 0 &&
           clock.swap_out_count == 0 && clock.swap_in_count == 0);
+  check("set LRU policy", swap_policy(POLICY_LRU) == 0);
+  struct swap_stat lru = get_stats();
+  check("LRU and reset counters",
+        lru.current_policy == POLICY_LRU && lru.page_faults == 0 &&
+          lru.swap_out_count == 0 && lru.swap_in_count == 0);
   check("reject unsupported policies",
-        swap_policy(-1) == -1 && swap_policy(2) == -1 && swap_policy(99) == -1);
+        swap_policy(-1) == -1 && swap_policy(3) == -1 && swap_policy(99) == -1);
   check("reject invalid stats pointers",
         swap_stats(0) == -1 &&
           swap_stats((struct swap_stat *)0x80000000L) == -1 &&
@@ -91,6 +96,48 @@ test_api(void)
   check("reject limit on a resident range", swap_limit(base, 2, 1) == -1);
   check("disable frame limit", swap_limit(0, 0, 0) == 0);
   check("release range for swap_limit", sbrk(-2 * PGSIZE) != (char *)-1);
+  check("restore original policy", swap_policy(initial.current_policy) == 0);
+}
+
+static void
+test_lru(void)
+{
+  struct swap_stat initial = get_stats();
+  int padding = (-(uint64)sbrk(0)) % PGSIZE;
+  check("align the recency test range", sbrklazy(padding) != (char *)-1);
+
+  int policies[] = {POLICY_FIFO, POLICY_LRU};
+  for (int i = 0; i < 2; i++) {
+    char *base = sbrklazy(3 * PGSIZE);
+    check("reserve three lazy pages with two resident frames",
+          base != (char *)-1 && swap_limit(base, 3, 2) == 0);
+    check("select the recency test policy", swap_policy(policies[i]) == 0);
+
+    *page_at(base, 0) = 11;
+    *page_at(base, 1) = 22;
+    // Two ticks leave at least one sampling interval between accesses.
+    pause(2);
+    check("revisit the oldest allocated page", *page_at(base, 0) == 11);
+    pause(2);
+    *page_at(base, 2) = 33;
+
+    struct swap_stat before = get_stats();
+    check("the third page forced one eviction", before.swap_out_count == 1);
+    check("the revisited page still contains its original data",
+          *page_at(base, 0) == 11);
+    struct swap_stat after = get_stats();
+    uint64 faults = after.region_page_faults - before.region_page_faults;
+    if (policies[i] == POLICY_FIFO) {
+      check("FIFO evicted the oldest allocated page", faults == 1);
+    } else {
+      check("LRU kept the more recently accessed page", faults == 0);
+      check("the least recently accessed page survived swap",
+            *page_at(base, 1) == 22);
+      check("LRU evicted the least recently accessed page",
+            get_stats().region_page_faults == after.region_page_faults + 1);
+    }
+    check("release the recency test range", sbrk(-3 * PGSIZE) != (char *)-1);
+  }
   check("restore original policy", swap_policy(initial.current_policy) == 0);
 }
 
@@ -309,7 +356,7 @@ main(int argc, char **argv)
   if (argc < 2 || argc > 3) {
     fprintf(
       2,
-      "usage: my_test api|basic|out|in|integrity|reuse|pressure|pipe|concurrent|resources [pages]\n");
+      "usage: my_test api|basic|out|in|integrity|reuse|pressure|pipe|lru|concurrent|resources [pages]\n");
     exit(1);
   }
 
@@ -318,6 +365,8 @@ main(int argc, char **argv)
     test_api();
   } else if (strcmp(mode, "pipe") == 0) {
     test_pipe_swapped();
+  } else if (strcmp(mode, "lru") == 0) {
+    test_lru();
   } else if (strcmp(mode, "concurrent") == 0) {
     test_concurrent();
   } else if (strcmp(mode, "resources") == 0) {

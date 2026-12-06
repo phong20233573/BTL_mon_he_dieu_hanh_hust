@@ -60,18 +60,26 @@ another hart. Keeping one swap slot in reserve lets a swapped page fault
 complete even when the regular slots are all occupied.
 
 FIFO selects the oldest eligible resident frame. Clock uses the Sv39 Accessed
-bit to give eligible frames a second chance. User programs can switch policies
-with swap_policy(POLICY_FIFO) or swap_policy(POLICY_CLOCK). Switching resets
-the fault and I/O counters. The current number of occupied slots is preserved.
+bit to give eligible frames a second chance. LRU samples this bit about every
+100 ms on QEMU and moves observed pages to the newest end of a separate
+recency list. Kernel accesses through page pins update the list immediately.
+LRU evicts the oldest eligible frame in this list. Accesses within one sample
+are grouped in FIFO order, so the result approximates per-access LRU.
+
+User programs can select POLICY_FIFO (0), POLICY_CLOCK (1), or POLICY_LRU (2)
+with swap_policy(). Switching resets the fault and I/O counters. The current
+number of occupied slots is preserved.
 
 DEMO FROM THE XV6 SHELL
 
   swapbench fifo scan       # 256 MiB, full readback and checksum
   swapbench clock locality  # 256 MiB, interleaving hot and sequential pages
+  swapbench lru locality    # same workload with sampled LRU
   swapbench belady 3        # 9 faults on 12 page references
   swapbench belady 4        # 10 faults on the same reference sequence
   my_test pressure          # pipe, fork and wait with swapped user pages
   my_test pipe              # across swapped pages, including an invalid read
+  my_test lru               # verify FIFO and LRU pick different victims
   my_test reuse             # release and reallocate a small swap-backed range
   my_test concurrent        # four 40 MiB workers verify their private data
   x2ram                     # independent 80 MiB RAM-only smoke test
@@ -95,8 +103,9 @@ init can retain a different mix of resident and swapped pages. The stock
 grind program runs indefinitely, so the host test checks progress in both
 workers over a bounded run and rejects kernel panics and grind errors.
 
-The comparison in docs/swap-fault-rate.svg uses five fresh QEMU boots per
-configuration with three vCPUs and the same FIFO warmup. 'scan' reads all
+The checked-in CSV and chart contain the earlier FIFO and Clock measurements.
+The commands above measure all three policies with five fresh QEMU boots per
+configuration, three vCPUs and the same FIFO warmup. 'scan' reads all
 65,536 pages in order. 'locality' adds one reference to a rotating set of 64
 hot pages per sequential page. Each run checks a 64-bit checksum over the
 entire 256 MiB region. The rate divides swap-ins in that region by the

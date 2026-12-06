@@ -116,7 +116,7 @@ sys_swap_policy(void)
   int policy;
   argint(0, &policy);
 
-  if (policy != POLICY_FIFO && policy != POLICY_CLOCK)
+  if (policy != POLICY_FIFO && policy != POLICY_CLOCK && policy != POLICY_LRU)
     return -1;
 
   vm_swap_policy(policy);

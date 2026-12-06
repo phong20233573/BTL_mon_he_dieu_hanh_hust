@@ -8,7 +8,7 @@
 # ./test-xv6.py crash  (runs the crash tests)
 # ./test-xv6.py log (runs the log crash test)
 # ./test-xv6.py swap (runs swap regression tests)
-# ./test-xv6.py swapbench --repeats 5 --csv docs/swap-results.csv (measures both policies)
+# ./test-xv6.py swapbench --repeats 5 --csv docs/swap-results.csv (measures all policies)
 
 import argparse
 import csv
@@ -263,7 +263,7 @@ def run_swap_command(command, expectation, timeout=120):
 
 
 def test_swap():
-    for command in ("api", "basic", "reuse", "pipe", "pressure"):
+    for command in ("api", "basic", "reuse", "pipe", "pressure", "lru"):
         run_swap_command("my_test " + command, r"^ALL MY_TESTS PASSED$")
     run_swap_command("x2ram", r"^x2ram: PASS - 80 MiB verified with no swap-out$")
     for frames, faults in ((3, 9), (4, 10)):
@@ -271,6 +271,7 @@ def test_swap():
                          rf"^BELADY frames={frames} .* faults={faults}$")
     measure_swap("fifo", "scan")
     measure_swap("clock", "locality")
+    measure_swap("lru", "locality")
 
 
 def measure_swap(policy, workload):
@@ -292,10 +293,13 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+SWAP_POLICIES = ("fifo", "clock", "lru")
+
+
 def summarize_swap(rows):
     summary = []
     for workload in ("scan", "locality"):
-        for policy in ("fifo", "clock"):
+        for policy in SWAP_POLICIES:
             group = [row for row in rows if row["policy"] == policy and row["workload"] == workload]
             rates = [100 * int(row["faults"]) / int(row["references"]) for row in group]
             row = {
@@ -316,7 +320,7 @@ def summarize_swap(rows):
 def test_swapbench():
     rows = [dict(measure_swap(policy, workload), run=sample)
             for sample in range(1, args.repeats + 1)
-            for workload in ("scan", "locality") for policy in ("fifo", "clock")]
+            for workload in ("scan", "locality") for policy in SWAP_POLICIES]
     if len({row["checksum"] for row in rows}) != 1:
         sys.exit("FAIL: the benchmark checksums differ")
     if args.csv:

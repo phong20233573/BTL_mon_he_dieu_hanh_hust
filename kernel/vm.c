@@ -13,6 +13,8 @@ extern char etext[];
 extern char trampoline[];
 
 #define NFRAMES ((PHYSTOP - KERNBASE) / PGSIZE)
+// QEMU's timebase runs at 10 MHz. Sample about once per timer interval.
+#define LRU_SAMPLE_PERIOD 1000000
 
 // A resident user frame leads back to its owning page table and virtual page.
 struct rmap_entry {
@@ -21,13 +23,65 @@ struct rmap_entry {
   uint pins;
   struct rmap_entry *next;
   struct rmap_entry *prev;
+  struct rmap_entry *lru_next;
+  struct rmap_entry *lru_prev;
 };
 
 static struct rmap_entry frames[NFRAMES];
 static struct rmap_entry resident = {.next = &resident, .prev = &resident};
+static struct rmap_entry lru = {.lru_next = &lru, .lru_prev = &lru};
 static struct rmap_entry *clock_hand = &resident;
+static uint64 lru_last_sample;
 static struct sleeplock vm_lock;
 static pagetable_t active_user[NCPU];
+
+static pte_t *walk(pagetable_t, uint64, int, int);
+
+static int
+user_pagetable_active(pagetable_t pagetable)
+{
+  for (int cpu = 0; cpu < NCPU; cpu++)
+    if (__atomic_load_n(&active_user[cpu], __ATOMIC_ACQUIRE) == pagetable)
+      return 1;
+  return 0;
+}
+
+// Keep recency independent of the FIFO order and Clock cursor.
+static void
+lru_touch(struct rmap_entry *frame)
+{
+  if (frame->lru_next == &lru)
+    return;
+  if (frame->lru_next) {
+    frame->lru_prev->lru_next = frame->lru_next;
+    frame->lru_next->lru_prev = frame->lru_prev;
+  }
+  frame->lru_prev = lru.lru_prev;
+  frame->lru_next = &lru;
+  lru.lru_prev->lru_next = frame;
+  lru.lru_prev = frame;
+}
+
+// Caller holds vm_lock. Only clear PTE_A after the owner has left user mode
+// and flushed its user TLB. Within one sample, visits are in FIFO order.
+static void
+lru_sample(void)
+{
+  uint64 now = r_time();
+  if (now - lru_last_sample < LRU_SAMPLE_PERIOD)
+    return;
+  lru_last_sample = now;
+
+  for (struct rmap_entry *f = resident.next; f != &resident; f = f->next) {
+    if (user_pagetable_active(f->pagetable))
+      continue;
+    pte_t *pte = walk(f->pagetable, f->va, 0, 0);
+    if (*pte & PTE_A) {
+      *pte &= ~PTE_A;
+      lru_touch(f);
+    }
+  }
+}
 
 static struct rmap_entry *
 rmap_for(uint64 pa)
@@ -47,6 +101,7 @@ rmap_add(uint64 pa, pagetable_t pagetable, uint64 va)
   frame->next = &resident;
   resident.prev->next = frame;
   resident.prev = frame;
+  lru_touch(frame);
 }
 
 static void
@@ -59,6 +114,8 @@ rmap_remove(uint64 pa)
     clock_hand = frame->next;
   frame->prev->next = frame->next;
   frame->next->prev = frame->prev;
+  frame->lru_prev->lru_next = frame->lru_next;
+  frame->lru_next->lru_prev = frame->lru_prev;
   *frame = (struct rmap_entry){0};
 }
 
@@ -70,6 +127,8 @@ rmap_temporarily_pin(uint64 pa, pagetable_t pagetable, uint64 va)
   if (frame->pagetable != pagetable || frame->va != va)
     panic("rmap pin mapping");
   frame->pins++;
+  if (swap_get_policy() == POLICY_LRU)
+    lru_touch(frame);
   return frame;
 }
 
@@ -86,6 +145,8 @@ void
 vm_user_enter(pagetable_t pagetable)
 {
   acquiresleep(&vm_lock);
+  if (swap_get_policy() == POLICY_LRU)
+    lru_sample();
   __atomic_store_n(&active_user[cpuid()], pagetable, __ATOMIC_RELEASE);
   releasesleep(&vm_lock);
 }
@@ -94,6 +155,15 @@ void
 vm_swap_policy(int policy)
 {
   acquiresleep(&vm_lock);
+  if (policy == POLICY_LRU && swap_get_policy() != POLICY_LRU) {
+    // Start from load order when there is no recency history for this policy.
+    for (struct rmap_entry *f = resident.next; f != &resident; f = f->next) {
+      lru_touch(f);
+      if (!user_pagetable_active(f->pagetable))
+        *walk(f->pagetable, f->va, 0, 0) &= ~PTE_A;
+    }
+    lru_last_sample = r_time();
+  }
   clock_hand = resident.next;
   myproc()->swap_region_faults = 0;
   swap_set_policy(policy);
@@ -107,22 +177,23 @@ evictable(struct rmap_entry *frame, struct proc *scope)
                 frame->va < scope->swap_limit_start ||
                 frame->va >= scope->swap_limit_end))
     return 0;
-  if (frame->pins)
-    return 0;
-  for (int cpu = 0; cpu < NCPU; cpu++)
-    if (__atomic_load_n(&active_user[cpu], __ATOMIC_ACQUIRE) ==
-        frame->pagetable)
-      return 0;
-  return 1;
+  return !frame->pins && !user_pagetable_active(frame->pagetable);
 }
-
-static pte_t *walk(pagetable_t, uint64, int, int);
 
 static struct rmap_entry *
 choose_victim(struct proc *scope)
 {
-  if (swap_get_policy() == POLICY_FIFO) {
+  int policy = swap_get_policy();
+  if (policy == POLICY_FIFO) {
     for (struct rmap_entry *f = resident.next; f != &resident; f = f->next)
+      if (evictable(f, scope))
+        return f;
+    return 0;
+  }
+
+  if (policy == POLICY_LRU) {
+    lru_sample();
+    for (struct rmap_entry *f = lru.lru_next; f != &lru; f = f->lru_next)
       if (evictable(f, scope))
         return f;
     return 0;
@@ -568,7 +639,8 @@ uvmpin(pagetable_t pagetable, uint64 sz, uint64 addr, int access)
   acquiresleep(&vm_lock);
   pte_t *pte = user_pte(pagetable, sz, addr, access, 0);
   if (pte) {
-    *pte |= PTE_A;
+    if (swap_get_policy() != POLICY_LRU)
+      *pte |= PTE_A;
     pa = PTE2PA(*pte);
     rmap_temporarily_pin(pa, pagetable, PGROUNDDOWN(addr));
   }
