@@ -17,8 +17,7 @@ debug_held_locks(void)
 
   for (int i = 0; i < 64; i++) {
     if (held_locks[cpu][i])
-      printk("[HELD LOCK] %s\n",
-             held_locks[cpu][i]->name);
+      printk("[HELD LOCK] %s\n", held_locks[cpu][i]->name);
   }
 }
 

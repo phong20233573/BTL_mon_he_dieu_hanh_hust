@@ -155,7 +155,8 @@ test_pipe_swapped(void)
 {
   enum { N = 64, PRESSURE = 132 * 1024 * 1024 };
   int fd[2];
-  check("prepare FIFO and pipe", swap_policy(POLICY_FIFO) == 0 && pipe(fd) == 0);
+  check("prepare FIFO and pipe",
+        swap_policy(POLICY_FIFO) == 0 && pipe(fd) == 0);
 
   uint64 brk = (uint64)sbrk(0);
   int padding = (-brk) % PGSIZE;
@@ -175,7 +176,8 @@ test_pipe_swapped(void)
   check("FIFO evicted old pages",
         filled.swap_out_count >= before.swap_out_count + 4);
 
-  check("pipe wrote all bytes across a page boundary", write(fd[1], src, N) == N);
+  check("pipe wrote all bytes across a page boundary",
+        write(fd[1], src, N) == N);
   struct swap_stat after_write = get_stats();
   check("pipe write restored both source pages",
         after_write.swap_in_count >= filled.swap_in_count + 2);

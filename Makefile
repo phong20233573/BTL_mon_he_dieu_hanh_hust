@@ -191,7 +191,8 @@ QEMUOPTS += -drive file=$(SWAP_IMAGE),if=none,format=raw,id=x1
 QEMUOPTS += -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
 
 # Keep the disk image in sync with the slot count compiled into the kernel.
-SWAP_MIB := $(shell awk '/^#define SWAP_MIB / {print $$3}' $K/swap.h)
+# Use an octal escape for the hash so GNU Make 3.81 can parse the shell call.
+SWAP_MIB := $(shell awk '$$1 == "\043define" && $$2 == "SWAP_MIB" {print $$3; exit}' $K/swap.h)
 .PHONY: FORCE
 $(SWAP_IMAGE): FORCE
 	@size=$$(($(SWAP_MIB) * 1024 * 1024)); \
