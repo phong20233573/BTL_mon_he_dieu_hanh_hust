@@ -499,8 +499,12 @@ sched(void)
 
   if (!holding(&p->lock))
     panic("sched p->lock");
-  if (mycpu()->noff != 1)
+  if (mycpu()->noff != 1) {
+    printk("[DEBUG] sched: pid=%d name=%s noff=%d\n", p->pid, p->name,
+           mycpu()->noff);
+    debug_held_locks();
     panic("sched locks");
+  }
   if (p->state == RUNNING)
     panic("sched RUNNING");
   if (intr_get())

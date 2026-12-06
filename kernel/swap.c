@@ -79,6 +79,8 @@ swap_free(uint slot)
   if (slot >= SWAP_SLOTS || !(bitmap[slot / 8] & (1 << (slot % 8))))
     panic("swap_free");
   bitmap[slot / 8] &= ~(1 << (slot % 8));
+  if (stats.used_slots == SWAP_SLOTS)
+    next_slot = slot;
   stats.used_slots--;
   release(&swap_lock);
 }

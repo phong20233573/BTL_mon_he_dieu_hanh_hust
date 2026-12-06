@@ -73,111 +73,133 @@ pipeclose(struct pipe *pi, int writable)
     release(&pi->lock);
 }
 
+// A pipe chunk is at most PIPESIZE bytes, spanning at most two pages.
+// These frames are never pinned while a process waits for pipe capacity.
+struct pipebuf {
+  uint64 pa[2];
+  uint offset;
+  int size;
+};
+
+static struct pipebuf
+pin_pipebuf(struct proc *p, uint64 addr, int size, int access)
+{
+  struct pipebuf buf = {.offset = addr % PGSIZE};
+  buf.pa[0] = uvmpin(p->pagetable, p->sz, addr, access);
+  if (!buf.pa[0])
+    return buf;
+  buf.size = size;
+  int first = PGSIZE - buf.offset;
+  if (size > first) {
+    buf.pa[1] = uvmpin(p->pagetable, p->sz, addr + first, access);
+    if (!buf.pa[1])
+      buf.size = first;
+  }
+  return buf;
+}
+
+static void
+unpin_pipebuf(struct pipebuf *buf)
+{
+  for (int i = 0; i < 2; i++)
+    if (buf->pa[i])
+      uvmunpin(buf->pa[i]);
+}
+
+static char *
+pipebuf_byte(struct pipebuf *buf, uint i)
+{
+  uint offset = buf->offset + i;
+  return (char *)(buf->pa[offset / PGSIZE] + offset % PGSIZE);
+}
+
 int
 pipewrite(struct pipe *pi, uint64 addr, int n)
 {
-  int i = 0;
-  uint64 pa = 0, pinned_va = 0;
-  struct proc *pr = myproc();
+  struct proc *p = myproc();
+  int written = 0;
 
-  acquire(&pi->lock);
-  while (i < n) {
-    if (pi->readopen == 0 || killed(pr)) {
-      i = -1;
-      break;
-    }
-    if (pi->nwrite == pi->nread + PIPESIZE) { //DOC: pipewrite-full
+  while (written < n) {
+    acquire(&pi->lock);
+    while (pi->nwrite - pi->nread == PIPESIZE && pi->readopen && !killed(p)) {
       wakeup(&pi->nread);
       sleep_prepare(&pi->nwrite);
       release(&pi->lock);
       sleep();
       acquire(&pi->lock);
-      continue;
     }
-
-    // Resolve and pin a new page outside the pipe spinlock.
-    uint64 va = addr + i;
-    if (!pa || PGROUNDDOWN(va) != pinned_va) {
+    if (!pi->readopen || killed(p)) {
       release(&pi->lock);
-      if (pa)
-        uvmunpin(pa);
-      pa = uvmpin(pr->pagetable, pr->sz, va, PTE_R);
-      pinned_va = PGROUNDDOWN(va);
-      acquire(&pi->lock);
-      if (!pa) {
-        if (i == 0)
-          i = -1;
-        break;
-      }
-      if (!pi->readopen || killed(pr)) {
-        i = -1;
-        break;
-      }
-      if (pi->nwrite == pi->nread + PIPESIZE)
-        continue;
+      return -1;
     }
+    int available = PIPESIZE - (pi->nwrite - pi->nread);
+    int want = n - written < available ? n - written : available;
+    release(&pi->lock);
 
-    do {
-      pi->data[pi->nwrite++ % PIPESIZE] = *(char *)(pa + (addr + i) % PGSIZE);
-      i++;
-    } while (i < n && (addr + i) % PGSIZE && pi->nwrite - pi->nread < PIPESIZE);
+    struct pipebuf buf = pin_pipebuf(p, addr + written, want, PTE_R);
+    if (!buf.size)
+      return written ? written : -1;
+
+    acquire(&pi->lock);
+    // The reader or another writer may have changed the ring during page-in.
+    if (!pi->readopen || killed(p)) {
+      release(&pi->lock);
+      unpin_pipebuf(&buf);
+      return -1;
+    }
+    available = PIPESIZE - (pi->nwrite - pi->nread);
+    int count = buf.size < available ? buf.size : available;
+    for (int i = 0; i < count; i++)
+      pi->data[pi->nwrite++ % PIPESIZE] = *pipebuf_byte(&buf, i);
+    if (count)
+      wakeup(&pi->nread);
+    release(&pi->lock);
+    unpin_pipebuf(&buf);
+    written += count;
   }
-  wakeup(&pi->nread);
-  release(&pi->lock);
-  if (pa)
-    uvmunpin(pa);
-  return i;
+  return written;
 }
 
 int
 piperead(struct pipe *pi, uint64 addr, int n)
 {
-  int i = 0;
-  uint64 pa = 0, pinned_va = 0;
-  struct proc *pr = myproc();
+  struct proc *p = myproc();
+  if (n <= 0)
+    return 0;
 
-  acquire(&pi->lock);
-  while (i < n) {
-    while (pi->nread == pi->nwrite && pi->writeopen && i == 0) {
-      if (killed(pr)) {
-        i = -1;
-        goto done;
+  for (;;) {
+    acquire(&pi->lock);
+    while (pi->nread == pi->nwrite && pi->writeopen) {
+      if (killed(p)) {
+        release(&pi->lock);
+        return -1;
       }
-      sleep_prepare(&pi->nread); //DOC: piperead-sleep
+      sleep_prepare(&pi->nread);
       release(&pi->lock);
       sleep();
       acquire(&pi->lock);
     }
-    if (pi->nread == pi->nwrite)
-      break;
+    int available = pi->nwrite - pi->nread;
+    release(&pi->lock);
+    if (!available)
+      return 0;
 
-    uint64 va = addr + i;
-    if (!pa || PGROUNDDOWN(va) != pinned_va) {
-      release(&pi->lock);
-      if (pa)
-        uvmunpin(pa);
-      pa = uvmpin(pr->pagetable, pr->sz, va, PTE_W);
-      pinned_va = PGROUNDDOWN(va);
-      acquire(&pi->lock);
-      if (!pa) {
-        if (i == 0)
-          i = -1;
-        break;
-      }
-      if (pi->nread == pi->nwrite)
-        continue;
-    }
+    struct pipebuf buf =
+      pin_pipebuf(p, addr, n < available ? n : available, PTE_W);
+    if (!buf.size)
+      return -1;
 
-    do {
-      *(char *)(pa + (addr + i) % PGSIZE) = pi->data[pi->nread++ % PIPESIZE];
-      i++;
-    } while (i < n && (addr + i) % PGSIZE && pi->nread != pi->nwrite);
+    acquire(&pi->lock);
+    // Consume only bytes that are still queued after resolving the buffer.
+    available = pi->nwrite - pi->nread;
+    int count = buf.size < available ? buf.size : available;
+    for (int i = 0; i < count; i++)
+      *pipebuf_byte(&buf, i) = pi->data[pi->nread++ % PIPESIZE];
+    if (count)
+      wakeup(&pi->nwrite);
+    release(&pi->lock);
+    unpin_pipebuf(&buf);
+    if (count)
+      return count;
   }
-
-done:
-  wakeup(&pi->nwrite);
-  release(&pi->lock);
-  if (pa)
-    uvmunpin(pa);
-  return i;
 }

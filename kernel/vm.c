@@ -62,6 +62,17 @@ rmap_remove(uint64 pa)
   *frame = (struct rmap_entry){0};
 }
 
+// Caller holds vm_lock, which also serializes victim selection.
+static struct rmap_entry *
+rmap_temporarily_pin(uint64 pa, pagetable_t pagetable, uint64 va)
+{
+  struct rmap_entry *frame = rmap_for(pa);
+  if (frame->pagetable != pagetable || frame->va != va)
+    panic("rmap pin mapping");
+  frame->pins++;
+  return frame;
+}
+
 // The trampoline has already switched away from the user page table and
 // flushed its TLB before usertrap calls this function.
 void
@@ -457,8 +468,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     pte_t source = *src;
     struct rmap_entry *pin = 0;
     if ((source & (PTE_V | PTE_U)) == (PTE_V | PTE_U)) {
-      pin = rmap_for(PTE2PA(source));
-      pin->pins++;
+      pin = rmap_temporarily_pin(PTE2PA(source), old, va);
     }
     void *mem = user_kalloc(0);
     if (pin)
@@ -560,7 +570,7 @@ uvmpin(pagetable_t pagetable, uint64 sz, uint64 addr, int access)
   if (pte) {
     *pte |= PTE_A;
     pa = PTE2PA(*pte);
-    rmap_for(pa)->pins++;
+    rmap_temporarily_pin(pa, pagetable, PGROUNDDOWN(addr));
   }
   releasesleep(&vm_lock);
   return pa;

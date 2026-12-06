@@ -87,57 +87,63 @@ consolewrite(int user_src, uint64 src, int n)
 int
 consoleread(int user_dst, uint64 dst, int n)
 {
-  int copied = 0;
-  uint64 pa = 0, pinned_va = 0;
   struct proc *p = myproc();
+  int copied = 0;
+  int done = 0;
 
-  acquire(&cons.lock);
-  while (copied < n) {
+  while (copied < n && !done) {
+    acquire(&cons.lock);
     while (cons.r == cons.w) {
       if (killed(p)) {
-        copied = -1;
-        goto done;
+        release(&cons.lock);
+        return -1;
       }
       sleep_prepare(&cons.r);
       release(&cons.lock);
       sleep();
       acquire(&cons.lock);
     }
-
-    char c = cons.buf[cons.r % INPUT_BUF_SIZE];
-    if (c == C('D')) {
+    if (cons.buf[cons.r % INPUT_BUF_SIZE] == C('D')) {
       if (copied == 0)
         cons.r++;
+      release(&cons.lock);
       break;
     }
 
-    if (user_dst && (!pa || PGROUNDDOWN(dst) != pinned_va)) {
+    uint64 pa = 0;
+    uint64 offset = dst % PGSIZE;
+    if (user_dst) {
       release(&cons.lock);
-      if (pa)
-        uvmunpin(pa);
       pa = uvmpin(p->pagetable, p->sz, dst, PTE_W);
-      pinned_va = PGROUNDDOWN(dst);
-      acquire(&cons.lock);
       if (!pa)
         break;
-      continue;
+      acquire(&cons.lock);
     }
 
-    cons.r++;
-    if (user_dst)
-      *(char *)(pa + dst % PGSIZE) = c;
-    else
-      *(char *)dst = c;
-    dst++;
-    copied++;
-    if (c == '\n')
-      break;
+    while (cons.r != cons.w && copied < n && (!user_dst || offset < PGSIZE)) {
+      char c = cons.buf[cons.r % INPUT_BUF_SIZE];
+      if (c == C('D')) {
+        if (copied == 0)
+          cons.r++;
+        done = 1;
+        break;
+      }
+      cons.r++;
+      if (user_dst)
+        *(char *)(pa + offset++) = c;
+      else
+        *(char *)dst = c;
+      dst++;
+      copied++;
+      if (c == '\n') {
+        done = 1;
+        break;
+      }
+    }
+    release(&cons.lock);
+    if (pa)
+      uvmunpin(pa);
   }
-
-done:
-  release(&cons.lock);
-  if (pa)
-    uvmunpin(pa);
   return copied;
 }
 

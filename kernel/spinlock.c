@@ -8,6 +8,20 @@
 #include "proc.h"
 #include "defs.h"
 
+static struct spinlock *held_locks[NCPU][64];
+
+void
+debug_held_locks(void)
+{
+  int cpu = cpuid();
+
+  for (int i = 0; i < 64; i++) {
+    if (held_locks[cpu][i])
+      printk("[HELD LOCK] %s\n",
+             held_locks[cpu][i]->name);
+  }
+}
+
 void
 initlock(struct spinlock *lk, char *name)
 {
@@ -39,6 +53,13 @@ acquire(struct spinlock *lk)
 
   // Record info about lock acquisition for holding() and debugging.
   lk->cpu = mycpu();
+
+  for (int i = 0; i < 64; i++) {
+    if (held_locks[cpuid()][i] == 0) {
+      held_locks[cpuid()][i] = lk;
+      break;
+    }
+  }
 }
 
 // Release the lock.
@@ -47,6 +68,13 @@ release(struct spinlock *lk)
 {
   if (!holding(lk))
     panic("release");
+
+  for (int i = 0; i < 64; i++) {
+    if (held_locks[cpuid()][i] == lk) {
+      held_locks[cpuid()][i] = 0;
+      break;
+    }
+  }
 
   lk->cpu = 0;
 

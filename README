@@ -71,6 +71,7 @@ DEMO FROM THE XV6 SHELL
   swapbench belady 3        # 9 faults on 12 page references
   swapbench belady 4        # 10 faults on the same reference sequence
   my_test pressure          # pipe, fork and wait with swapped user pages
+  my_test pipe              # across swapped pages, including an invalid read
   my_test reuse             # release and reallocate a small swap-backed range
   my_test concurrent        # four 40 MiB workers verify their private data
   x2ram                     # independent 80 MiB RAM-only smoke test

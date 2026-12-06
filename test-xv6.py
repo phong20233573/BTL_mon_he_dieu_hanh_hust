@@ -263,7 +263,7 @@ def run_swap_command(command, expectation, timeout=120):
 
 
 def test_swap():
-    for command in ("api", "basic", "reuse", "pressure"):
+    for command in ("api", "basic", "reuse", "pipe", "pressure"):
         run_swap_command("my_test " + command, r"^ALL MY_TESTS PASSED$")
     run_swap_command("x2ram", r"^x2ram: PASS - 80 MiB verified with no swap-out$")
     for frames, faults in ((3, 9), (4, 10)):

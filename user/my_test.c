@@ -151,6 +151,52 @@ test_reuse(int pages)
 }
 
 static void
+test_pipe_swapped(void)
+{
+  enum { N = 64, PRESSURE = 132 * 1024 * 1024 };
+  int fd[2];
+  check("prepare FIFO and pipe", swap_policy(POLICY_FIFO) == 0 && pipe(fd) == 0);
+
+  uint64 brk = (uint64)sbrk(0);
+  int padding = (-brk) % PGSIZE;
+  check("align pipe buffers", sbrk(padding) != (char *)-1);
+  char *buf = sbrk(4 * PGSIZE);
+  check("allocate pipe buffers", buf != (char *)-1);
+  char *src = buf + PGSIZE - N / 2;
+  char *dst = buf + 3 * PGSIZE - N / 2;
+  for (int i = 0; i < N; i++) {
+    src[i] = i + 11;
+    dst[i] = 0;
+  }
+
+  struct swap_stat before = get_stats();
+  check("create swap pressure", sbrk(PRESSURE) != (char *)-1);
+  struct swap_stat filled = get_stats();
+  check("FIFO evicted old pages",
+        filled.swap_out_count >= before.swap_out_count + 4);
+
+  check("pipe wrote all bytes across a page boundary", write(fd[1], src, N) == N);
+  struct swap_stat after_write = get_stats();
+  check("pipe write restored both source pages",
+        after_write.swap_in_count >= filled.swap_in_count + 2);
+
+  check("pipe rejected an invalid destination",
+        read(fd[0], (void *)0x80000000L, 1) == -1);
+  struct swap_stat before_read = get_stats();
+  check("pipe read all bytes across a page boundary", read(fd[0], dst, N) == N);
+  struct swap_stat after_read = get_stats();
+  check("pipe read restored both destination pages",
+        after_read.swap_in_count >= before_read.swap_in_count + 2);
+
+  int intact = 1;
+  for (int i = 0; intact && i < N; i++)
+    intact = dst[i] == i + 11;
+  check("pipe data survived swap and the rejected read", intact);
+  close(fd[0]);
+  close(fd[1]);
+}
+
+static void
 test_pressure(int pages)
 {
   check("select FIFO", swap_policy(POLICY_FIFO) == 0);
@@ -261,13 +307,15 @@ main(int argc, char **argv)
   if (argc < 2 || argc > 3) {
     fprintf(
       2,
-      "usage: my_test api|basic|out|in|integrity|reuse|pressure|concurrent|resources [pages]\n");
+      "usage: my_test api|basic|out|in|integrity|reuse|pressure|pipe|concurrent|resources [pages]\n");
     exit(1);
   }
 
   char *mode = argv[1];
   if (strcmp(mode, "api") == 0) {
     test_api();
+  } else if (strcmp(mode, "pipe") == 0) {
+    test_pipe_swapped();
   } else if (strcmp(mode, "concurrent") == 0) {
     test_concurrent();
   } else if (strcmp(mode, "resources") == 0) {

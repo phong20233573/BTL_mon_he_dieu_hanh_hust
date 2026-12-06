@@ -110,6 +110,7 @@ void            procdump(void);
 void            swtch(struct context*, struct context*);
 
 // spinlock.c
+void            debug_held_locks(void);
 void            acquire(struct spinlock*);
 int             holding(struct spinlock*);
 void            initlock(struct spinlock*, char*);
