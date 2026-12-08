@@ -103,9 +103,9 @@ init can retain a different mix of resident and swapped pages. The stock
 grind program runs indefinitely, so the host test checks progress in both
 workers over a bounded run and rejects kernel panics and grind errors.
 
-The checked-in CSV and chart contain the earlier FIFO and Clock measurements.
-The commands above measure all three policies with five fresh QEMU boots per
-configuration, three vCPUs and the same FIFO warmup. 'scan' reads all
+The chart in docs/swap-fault-rate.svg compares FIFO, Clock and LRU. The CSV
+files record five fresh QEMU boots per configuration, with three vCPUs and
+the same FIFO warmup for each policy. 'scan' reads all
 65,536 pages in order. 'locality' adds one reference to a rotating set of 64
 hot pages per sequential page. Each run checks a 64-bit checksum over the
 entire 256 MiB region. The rate divides swap-ins in that region by the

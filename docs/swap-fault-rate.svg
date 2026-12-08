@@ -137,79 +137,118 @@
 </g>
 	<g id="gnuplot_plot_1" ><title>FIFO</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<g transform="translate(569.39,92.74)" stroke="none" fill="black" font-family="sans-serif" font-size="13.00"  text-anchor="end">
+	<g transform="translate(459.54,92.74)" stroke="none" fill="black" font-family="sans-serif" font-size="13.00"  text-anchor="end">
 		<text><tspan font-family="sans-serif" >FIFO</tspan></text>
 	</g>
 </g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
 	<g stroke='none' shape-rendering='crispEdges'>
-		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '578.49,93.38 624.64,93.38 624.64,83.63 578.49,83.63 '/>
-		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '154.08,397.60 247.17,397.60 247.17,98.87 154.08,98.87 '/>
-		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '475.05,397.60 568.14,397.60 568.14,247.94 475.05,247.94 '/>
+		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '468.64,93.38 514.79,93.38 514.79,83.63 468.64,83.63 '/>
+		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '131.61,397.60 205.44,397.60 205.44,98.87 131.61,98.87 '/>
+		<polygon fill = 'rgb( 33,  89, 160)' fill-opacity = '0.950000' points = '452.58,397.60 526.42,397.60 526.42,247.94 452.58,247.94 '/>
 	</g>
 </g>
 	</g>
 	<g id="gnuplot_plot_2" ><title>Clock</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<g transform="translate(679.24,92.74)" stroke="none" fill="black" font-family="sans-serif" font-size="13.00"  text-anchor="end">
+	<g transform="translate(569.39,92.74)" stroke="none" fill="black" font-family="sans-serif" font-size="13.00"  text-anchor="end">
 		<text><tspan font-family="sans-serif" >Clock</tspan></text>
 	</g>
 </g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
 	<g stroke='none' shape-rendering='crispEdges'>
-		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '688.34,93.38 734.49,93.38 734.49,83.63 688.34,83.63 '/>
-		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '263.21,397.60 356.30,397.60 356.30,98.87 263.21,98.87 '/>
-		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '584.18,397.60 677.27,397.60 677.27,248.00 584.18,248.00 '/>
+		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '578.49,93.38 624.64,93.38 624.64,83.63 578.49,83.63 '/>
+		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '218.27,397.60 292.11,397.60 292.11,98.87 218.27,98.87 '/>
+		<polygon fill = 'rgb(173,  59,  24)' fill-opacity = '0.950000' points = '539.24,397.60 613.08,397.60 613.08,248.02 539.24,248.02 '/>
 	</g>
 </g>
 	</g>
-	<g id="gnuplot_plot_3"  fill="none"><title>gnuplot_plot_3</title>
+	<g id="gnuplot_plot_3" ><title>LRU</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<path stroke='rgb( 22,  59, 106)'  d='M200.62,98.88 M195.75,98.88 L205.49,98.88 M195.75,98.88 L205.49,98.88 M521.59,247.95 M516.72,247.95 L526.46,247.95
-		M516.72,247.95 L526.46,247.95  '/></g>
-<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt6' transform='translate(200.62,98.88) scale(4.88)' color='white'/>
+	<g transform="translate(679.24,92.74)" stroke="none" fill="black" font-family="sans-serif" font-size="13.00"  text-anchor="end">
+		<text><tspan font-family="sans-serif" >LRU</tspan></text>
+	</g>
 </g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt2' transform='translate(200.62,98.88) scale(4.88)' color='rgb( 22,  59, 106)'/>
-	<use xlink:href='#gpPt6' transform='translate(521.59,247.95) scale(4.88)' color='white'/>
-</g>
-<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt2' transform='translate(521.59,247.95) scale(4.88)' color='rgb( 22,  59, 106)'/>
+	<g stroke='none' shape-rendering='crispEdges'>
+		<polygon fill = 'rgb( 24, 110,  85)' fill-opacity = '0.950000' points = '688.34,93.38 734.49,93.38 734.49,83.63 688.34,83.63 '/>
+		<polygon fill = 'rgb( 24, 110,  85)' fill-opacity = '0.950000' points = '304.93,397.60 378.77,397.60 378.77,98.87 304.93,98.87 '/>
+		<polygon fill = 'rgb( 24, 110,  85)' fill-opacity = '0.950000' points = '625.91,397.60 699.74,397.60 699.74,248.23 625.91,248.23 '/>
+	</g>
 </g>
 	</g>
 	<g id="gnuplot_plot_4"  fill="none"><title>gnuplot_plot_4</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<path stroke='rgb(116,  42,  23)'  d='M309.75,98.88 M304.88,98.88 L314.62,98.88 M304.88,98.88 L314.62,98.88 M630.72,248.01 M625.85,248.01 L635.59,248.01
-		M625.85,248.01 L635.59,248.01  '/></g>
+	<path stroke='rgb( 22,  59, 106)'  d='M168.52,98.88 M163.65,98.88 L173.39,98.88 M163.65,98.88 L173.39,98.88 M489.49,247.95 M484.62,247.95 L494.36,247.95
+		M484.62,247.95 L494.36,247.95  '/></g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt6' transform='translate(309.75,98.88) scale(4.88)' color='white'/>
+	<use xlink:href='#gpPt6' transform='translate(168.52,98.88) scale(4.88)' color='white'/>
 </g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt3' transform='translate(309.75,98.88) scale(4.88)' color='rgb(116,  42,  23)'/>
-	<use xlink:href='#gpPt6' transform='translate(630.72,248.01) scale(4.88)' color='white'/>
+	<use xlink:href='#gpPt3' transform='translate(168.52,98.88) scale(4.88)' color='rgb( 22,  59, 106)'/>
+	<use xlink:href='#gpPt6' transform='translate(489.49,247.95) scale(4.88)' color='white'/>
 </g>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<use xlink:href='#gpPt3' transform='translate(630.72,248.01) scale(4.88)' color='rgb(116,  42,  23)'/>
+	<use xlink:href='#gpPt3' transform='translate(489.49,247.95) scale(4.88)' color='rgb( 22,  59, 106)'/>
 </g>
 	</g>
 	<g id="gnuplot_plot_5"  fill="none"><title>gnuplot_plot_5</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<g transform="translate(200.62,115.06)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
-		<text><tspan font-family="sans-serif" >100.00%</tspan></text>
-	</g>
-	<g transform="translate(521.59,264.13)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
-		<text><tspan font-family="sans-serif" >50.10%</tspan></text>
-	</g>
+	<path stroke='rgb(116,  42,  23)'  d='M255.18,98.88 M250.31,98.88 L260.05,98.88 M250.31,98.88 L260.05,98.88 M576.16,248.03 M571.29,248.03 L581.03,248.03
+		M571.29,248.03 L581.03,248.03  '/></g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt6' transform='translate(255.18,98.88) scale(4.88)' color='white'/>
+</g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt4' transform='translate(255.18,98.88) scale(4.88)' color='rgb(116,  42,  23)'/>
+	<use xlink:href='#gpPt6' transform='translate(576.16,248.03) scale(4.88)' color='white'/>
+</g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt4' transform='translate(576.16,248.03) scale(4.88)' color='rgb(116,  42,  23)'/>
 </g>
 	</g>
 	<g id="gnuplot_plot_6"  fill="none"><title>gnuplot_plot_6</title>
 <g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
-	<g transform="translate(309.75,115.06)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+	<path stroke='rgb( 16,  74,  57)'  d='M341.85,98.88 M336.98,98.88 L346.72,98.88 M336.98,98.88 L346.72,98.88 M662.82,248.24 M657.95,248.24 L667.69,248.24
+		M657.95,248.24 L667.69,248.24  '/></g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt6' transform='translate(341.85,98.88) scale(4.88)' color='white'/>
+</g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt5' transform='translate(341.85,98.88) scale(4.88)' color='rgb( 16,  74,  57)'/>
+	<use xlink:href='#gpPt6' transform='translate(662.82,248.24) scale(4.88)' color='white'/>
+</g>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<use xlink:href='#gpPt5' transform='translate(662.82,248.24) scale(4.88)' color='rgb( 16,  74,  57)'/>
+</g>
+	</g>
+	<g id="gnuplot_plot_7"  fill="none"><title>gnuplot_plot_7</title>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<g transform="translate(168.52,115.06)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
 		<text><tspan font-family="sans-serif" >100.00%</tspan></text>
 	</g>
-	<g transform="translate(630.72,264.19)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
-		<text><tspan font-family="sans-serif" >50.08%</tspan></text>
+	<g transform="translate(489.49,264.13)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+		<text><tspan font-family="sans-serif" >50.10%</tspan></text>
+	</g>
+</g>
+	</g>
+	<g id="gnuplot_plot_8"  fill="none"><title>gnuplot_plot_8</title>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<g transform="translate(255.18,115.06)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+		<text><tspan font-family="sans-serif" >100.00%</tspan></text>
+	</g>
+	<g transform="translate(576.16,264.21)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+		<text><tspan font-family="sans-serif" >50.07%</tspan></text>
+	</g>
+</g>
+	</g>
+	<g id="gnuplot_plot_9"  fill="none"><title>gnuplot_plot_9</title>
+<g fill="none" color="black" stroke="currentColor" stroke-width="1.00" stroke-linecap="butt" stroke-linejoin="miter">
+	<g transform="translate(341.85,115.06)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+		<text><tspan font-family="sans-serif" >100.00%</tspan></text>
+	</g>
+	<g transform="translate(662.82,264.42)" stroke="none" fill="rgb(255,255,255)" font-family="sans-serif" font-size="13.00"  text-anchor="middle">
+		<text><tspan font-family="sans-serif" >50.00%</tspan></text>
 	</g>
 </g>
 	</g>
