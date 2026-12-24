@@ -129,6 +129,8 @@ main(int argc, char **argv)
     policy = POLICY_FIFO;
   else if (strcmp(argv[1], "clock") == 0)
     policy = POLICY_CLOCK;
+  else if (strcmp(argv[1], "lru") == 0)
+    policy = POLICY_LRU;
   else
     fail("unknown policy");
   if (strcmp(argv[2], "scan") != 0 && strcmp(argv[2], "locality") != 0)

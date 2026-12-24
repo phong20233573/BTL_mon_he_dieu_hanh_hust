@@ -82,11 +82,11 @@ mycpu(void)
 struct proc *
 myproc(void)
 {
-  push_off();
-  struct cpu *c = mycpu();
-  struct proc *p = c->proc;
-  pop_off();
-  return p;
+  push_off();// tắt ngắt để đảm bảo rằng tiến trình hiện tại không bị thay đổi trong khi truy cập. Điều này giúp tránh các vấn đề về đồng bộ hóa khi nhiều CPU có thể truy cập vào cùng một tiến trình.
+  struct cpu *c = mycpu();// lấy con trỏ đến cấu trúc cpu hiện tại, đại diện cho CPU đang chạy tiến trình hiện tại.(cpu1,2,3,...)
+  struct proc *p = c->proc;// lấy con trỏ đến cấu trúc proc hiện tại, đại diện cho tiến trình đang chạy trên CPU hiện tại. Cấu trúc proc chứa thông tin về tiến trình, bao gồm trạng thái, bộ nhớ, và các thông tin khác.
+  pop_off();// bật lại ngắt sau khi truy cập xong tiến trình hiện tại. Điều này cho phép CPU tiếp tục xử lý các ngắt và đảm bảo rằng hệ thống vẫn hoạt động bình thường.
+  return p;// trả về con trỏ đến cấu trúc proc hiện tại, đại diện cho tiến trình đang chạy trên CPU hiện tại. Nếu không có tiến trình nào đang chạy, trả về giá trị 0.
 }
 
 int
@@ -236,23 +236,23 @@ userinit(void)
 // Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
 int
-growproc(int n)
+growproc(int n)// tham số n là số byte mà tiến trình muốn tăng hoặc giảm bộ nhớ của nó. Nếu n dương, tiến trình muốn tăng bộ nhớ; nếu n âm, tiến trình muốn giảm bộ nhớ.
 {
-  uint64 sz;
-  struct proc *p = myproc();
+  uint64 sz;// biến sz lưu trữ kích thước bộ nhớ hiện tại của tiến trình.
+  struct proc *p = myproc();// biến p trỏ đến tiến trình hiện tại.
 
-  sz = p->sz;
+  sz = p->sz;//p là con trỏ trỏ đến tiến trình hiện tại, toán tử p->sz nghĩa là truy cập vào thành viên sz của cấu trúc proc(có thể struct này ở kernel/proc.c). Thành viên sz lưu trữ kích thước bộ nhớ hiện tại của tiến trình.
   if (n > 0) {
     if (sz + n > TRAPFRAME) {
-      return -1;
+      return -1;// kiểm tra xem việc tăng bộ nhớ có vượt quá giới hạn TRAPFRAME hay không. Nếu vượt quá, trả về -1 để báo lỗi.
     }
-    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {// gọi hàm uvmalloc để cấp phát bộ nhớ mới cho tiến trình. Hàm này nhận vào bảng trang của tiến trình, kích thước hiện tại, kích thước mới và quyền truy cập (PTE_W). Nếu cấp phát thất bại, trả về 0.
       return -1;
     }
   } else if (n < 0) {
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    sz = uvmdealloc(p->pagetable, sz, sz + n);// gọi hàm uvmdealloc để giải phóng bộ nhớ của tiến trình. Hàm này nhận vào bảng trang của tiến trình, kích thước hiện tại và kích thước mới. Nó trả về kích thước mới sau khi giải phóng bộ nhớ. 
     if (sz < p->swap_limit_end)
-      vm_swap_limit(0, 0, 0);
+      vm_swap_limit(0, 0, 0);// nếu tiến trình giảm Sbộ nhớ và kích thước mới nhỏ hơn giới hạn swap hiện tại, gọi hàm vm_swap_limit để đặt lại giới hạn swap_frame về 0.
   }
   p->sz = sz;
   return 0;

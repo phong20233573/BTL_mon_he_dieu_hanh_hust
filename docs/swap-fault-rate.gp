@@ -14,17 +14,21 @@ set grid ytics back lc rgb "#dbe3ec"
 set border 3 lc rgb "#475569"
 set tics nomirror
 set key top right horizontal
-set boxwidth 0.29 absolute
+set boxwidth 0.22 absolute
 set style fill solid 0.95 noborder
 
 csv = "docs/swap-summary.csv"
 x(workload) = workload eq "scan" ? 0 : 1
-fifo(dummy) = stringcolumn(1) eq "fifo" ? x(stringcolumn(2)) - 0.17 : 1/0
-clock(dummy) = stringcolumn(1) eq "clock" ? x(stringcolumn(2)) + 0.17 : 1/0
+fifo(dummy) = stringcolumn(1) eq "fifo" ? x(stringcolumn(2)) - 0.24 : 1/0
+clock(dummy) = stringcolumn(1) eq "clock" ? x(stringcolumn(2)) : 1/0
+lru(dummy) = stringcolumn(1) eq "lru" ? x(stringcolumn(2)) + 0.24 : 1/0
 
 plot csv using (fifo(0)):4 with boxes lc rgb "#2159a0" title "FIFO", \
      csv using (clock(0)):4 with boxes lc rgb "#ad3b18" title "Clock", \
+     csv using (lru(0)):4 with boxes lc rgb "#287a58" title "LRU", \
      csv using (fifo(0)):4:6:7 with yerrorbars lc rgb "#163b6a" notitle, \
      csv using (clock(0)):4:6:7 with yerrorbars lc rgb "#742a17" notitle, \
+     csv using (lru(0)):4:6:7 with yerrorbars lc rgb "#1c563e" notitle, \
      csv using (fifo(0)):($4 - 4):(sprintf("%.2f%%", $4)) with labels tc rgb "white" notitle, \
-     csv using (clock(0)):($4 - 4):(sprintf("%.2f%%", $4)) with labels tc rgb "white" notitle
+     csv using (clock(0)):($4 - 4):(sprintf("%.2f%%", $4)) with labels tc rgb "white" notitle, \
+     csv using (lru(0)):($4 - 4):(sprintf("%.2f%%", $4)) with labels tc rgb "white" notitle

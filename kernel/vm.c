@@ -18,14 +18,17 @@ extern char trampoline[];
 struct rmap_entry {
   pagetable_t pagetable;
   uint64 va;
-  uint pins;
-  struct rmap_entry *next;
+  uint pins;// dùng để đếm số lượng lần trang vật lý được "pin" (khóa) bởi các tiến trình hoặc các phần của hệ thống. Khi một trang vật lý được pin, nó không thể bị hoán đổi ra khỏi bộ nhớ cho đến khi số lượng pin giảm về 0. Điều này đảm bảo rằng các tiến trình hoặc các phần của hệ thống có thể truy cập vào trang vật lý mà không lo bị mất dữ liệu do hoán đổi.
+  uint64 last_used;// lưu trữ thời điểm (hoặc số lượng truy cập) cuối cùng mà trang vật lý này được sử dụng. Nó được sử dụng để thực hiện các chính sách quản lý bộ nhớ như Least Recently Used (LRU), nơi các trang ít được sử dụng gần đây sẽ được ưu tiên hoán đổi ra khỏi bộ nhớ khi cần giải phóng không gian.
+  struct rmap_entry *next;// con trỏ đến phần tử tiếp theo trong danh sách liên kết của các trang vật lý đang cư trú. Danh sách này được sử dụng để quản lý các trang vật lý và thực hiện các thao tác như tìm kiếm, thêm hoặc xóa các trang vật lý khỏi danh sách.
   struct rmap_entry *prev;
 };
 
 static struct rmap_entry frames[NFRAMES];
-static struct rmap_entry resident = {.next = &resident, .prev = &resident};
+static struct rmap_entry resident = {.next = &resident, .prev = &resident};// cấu trúc kiểu khóa vòng, nhằm chỉ ra danh sách các trang vật lý mà đã được user ánh xạ bằng pte đang cư trú trong bộ nhớ. Cấu trúc này được sử dụng để quản lý các trang vật lý và thực hiện các thao tác như tìm kiếm, thêm hoặc xóa các trang vật lý khỏi danh sách.
+// con trỏ 
 static struct rmap_entry *clock_hand = &resident;
+static uint64 lru_clock;
 static struct sleeplock vm_lock;
 static pagetable_t active_user[NCPU];
 
@@ -38,12 +41,13 @@ rmap_for(uint64 pa)
 static void
 rmap_add(uint64 pa, pagetable_t pagetable, uint64 va)
 {
-  struct rmap_entry *frame = rmap_for(pa);
-  if (frame->pagetable)
+  struct rmap_entry *frame = rmap_for(pa);//quy đổi địa chỉ vật lý thành chỉ số trong mảng frames, sau đó lấy con trỏ đến phần tử tương ứng trong mảng frames. Điều này cho phép truy cập và thao tác với thông tin liên quan đến trang vật lý cụ thể.
+  if (frame->pagetable)//kiểm tra trường pagetable của phần tử frame. Nếu trường này đã được thiết lập (tức là không phải NULL), điều đó có nghĩa là trang vật lý đã được ánh xạ đến một bảng trang khác và không thể thêm ánh xạ mới cho cùng một trang vật lý.
     panic("rmap_add");
   frame->pagetable = pagetable;
   frame->va = va;
-  frame->prev = resident.prev;
+  frame->last_used = ++lru_clock;
+  frame->prev = resident.prev;//trong 1 vòng thì resident.prev trỏ tới cuối danh sách, do đó câu lệnh này là đang thêm fram vào danh sách 
   frame->next = &resident;
   resident.prev->next = frame;
   resident.prev = frame;
@@ -128,6 +132,22 @@ choose_victim(struct proc *scope)
     return 0;
   }
 
+  if (swap_get_policy() == POLICY_LRU) {
+    struct rmap_entry *victim = 0;
+    for (struct rmap_entry *f = resident.next; f != &resident; f = f->next) {
+      if (!evictable(f, scope))
+        continue;
+      pte_t *pte = walk(f->pagetable, f->va, 0, 0);
+      if (*pte & PTE_A) {
+        f->last_used = ++lru_clock;
+        *pte &= ~PTE_A;
+      }
+      if (!victim || f->last_used < victim->last_used)
+        victim = f;
+    }
+    return victim;
+  }
+
   // A complete first pass can give each eligible frame a second chance.
   if (clock_hand == &resident)
     clock_hand = resident.next;
@@ -153,26 +173,26 @@ choose_victim(struct proc *scope)
 // Caller holds vm_lock. Return the reclaimed frame directly so a competing
 // kernel allocation cannot take it between eviction and reuse.
 static void *
-evict_page(int swapin, struct proc *scope)
+evict_page(int swapin, struct proc *scope)//int swapin là cờ báo hiệu ngữ cảnh gọi hàm (1 nếu đang nạp lại trang từ ổ đĩa lên RAM do Page Fault; 0 nếu đang cấp phát mới bình thường). struct proc *scope là con trỏ đến tiến trình hiện tại, được sử dụng để xác định phạm vi của các trang vật lý có thể bị đẩy ra ngoài. Nếu scope không phải NULL, chỉ các trang vật lý thuộc phạm vi của tiến trình này mới có thể bị đẩy ra ngoài.
 {
-  int slot = swap_alloc(swapin);
+  int slot = swap_alloc(swapin);// swap alloc đánh dấu slot trống trong bitmap
   if (slot < 0)
     return 0;
-  struct rmap_entry *f = choose_victim(scope);
+  struct rmap_entry *f = choose_victim(scope);//choose_victim(scope) trả về con trỏ f trỏ tới phần tử trong mảng ánh xạ ngược (frames) đại diện cho khung trang sẽ bị đẩy ra ngoài
   if (!f) {
-    swap_free(slot);
+    swap_free(slot);// nếu không tìm thấy khung trang nào để đẩy ra ngoài, giải phóng slot đã cấp phát trước đó bằng swap_free(slot) để tránh lãng phí tài nguyên. Điều này đảm bảo rằng hệ thống không giữ lại các slot trống mà không sử dụng được.
     return 0;
   }
 
-  uint64 pa = KERNBASE + (uint64)(f - frames) * PGSIZE;
+  uint64 pa = KERNBASE + (uint64)(f - frames) * PGSIZE;//địa chỉ vật lý của khung trang được chọn để đẩy ra ngoài. Nó được tính bằng cách lấy địa chỉ cơ sở của bộ nhớ vật lý (KERNBASE) cộng với offset của phần tử f trong mảng frames nhân với kích thước trang (PGSIZE). Điều này cho phép xác định vị trí chính xác của khung trang trong bộ nhớ vật lý.
   pte_t *pte = walk(f->pagetable, f->va, 0, 0);
   if (pte == 0 || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U) ||
-      PTE2PA(*pte) != pa)
+      PTE2PA(*pte) != pa)//chỉ cần 1 trong 3 đúng sẽ gọi panic
     panic("swap victim");
-  swap_out(slot, (void *)pa);
-  *pte = PTE_MAKE_SWAP(slot, PTE_FLAGS(*pte));
-  rmap_remove(pa);
-  return (void *)pa;
+  swap_out(slot, (void *)pa);//swap_out(slot, (void *)pa) thực hiện việc ghi dữ liệu từ khung trang vật lý tại địa chỉ pa vào vị trí swap được chỉ định bởi slot. Điều này cho phép giải phóng khung trang vật lý để sử dụng cho các trang khác trong bộ nhớ.
+  *pte = PTE_MAKE_SWAP(slot, PTE_FLAGS(*pte));// cập nhật PTE để chỉ ra rằng trang hiện tại đã được hoán đổi ra ngoài và lưu trữ thông tin về vị trí swap (slot) và các cờ quyền truy cập (PTE_FLAGS(*pte)). Điều này cho phép hệ thống biết rằng trang này không còn cư trú trong bộ nhớ vật lý và cần được nạp lại từ swap khi cần thiết.
+  rmap_remove(pa);// loại bỏ ánh xạ ngược của khung trang vật lý đã bị đẩy ra ngoài khỏi danh sách resident. Điều này đảm bảo rằng hệ thống không giữ lại thông tin về khung trang vật lý không còn cư trú trong bộ nhớ.
+  return (void *)pa;// trả về địa chỉ vật lý của khung trang đã bị đẩy ra ngoài, cho phép các phần khác của hệ thống sử dụng khung trang này cho các mục đích khác, chẳng hạn như cấp phát bộ nhớ mới hoặc nạp lại dữ liệu từ swap khi cần thiết.
 }
 
 static void *
@@ -217,22 +237,22 @@ vm_swap_limit(uint64 base, int pages, int frames)
   return 0;
 }
 
-static void *
-alloc_user_frame(pagetable_t pagetable, uint64 va, int swapin)
-{
+static void *// hàm này nhằm đặt giới hạn số lượng frame ram trong  tiến trình, nhằm test nhanh cơ chế swap. Nếu tiến trình vượt quá giới hạn này, sẽ chọn một frame để swap ra ổ đĩa.
+alloc_user_frame(pagetable_t pagetable, uint64 va, int swapin)//int swapin: Cờ báo hiệu ngữ cảnh gọi hàm (1 nếu đang nạp lại trang từ ổ đĩa lên RAM do Page Fault; 0 nếu đang cấp phát mới bình thường).
+{//nếu để swap limit frame =0 thì không giới hạn số lượng frame ram trong tiến trình, nếu >0 thì sẽ giới hạn số lượng frame ram trong tiến trình, nhằm test nhanh cơ chế swap. Nếu tiến trình vượt quá giới hạn này, sẽ chọn một frame để swap ra ổ đĩa.
   struct proc *p = myproc();
   if (p->swap_limit_frames && pagetable == p->pagetable &&
       va >= p->swap_limit_start && va < p->swap_limit_end) {
-    int resident_pages = 0;
+    int resident_pages = 0;// biến lưu số lượng trang hiện đang cư trú trong phạm vi giới hạn swap của tiến trình. Nó được sử dụng để kiểm tra xem số lượng trang cư trú có vượt quá giới hạn swap hay không.
     for (uint64 a = p->swap_limit_start; a < p->swap_limit_end; a += PGSIZE) {
       pte_t *pte = walk(pagetable, a, 0, 0);
       if (pte && (*pte & PTE_V))
         resident_pages++;
     }
     if (resident_pages >= p->swap_limit_frames)
-      return evict_page(swapin, p);
+      return evict_page(swapin, p);//nếu chạm ngưỡng thì chọn trang nạn nhân để swap
   }
-  return user_kalloc(swapin);
+  return user_kalloc(swapin);// cấp phát bình thường
 }
 
 // Make a direct-map page table for the kernel.
@@ -270,7 +290,7 @@ kvmmake(void)
   proc_mapstacks(kpgtbl);
 
   return kpgtbl;
-}
+}//
 
 // add a mapping to the kernel page table.
 // only used when booting.
@@ -389,25 +409,27 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
+//đầu vào: pagetable là bảng trang gốc của tiến trình, oldsz là kích thước bộ nhớ hiện tại, newsz là kích thước bộ nhớ mới cần cấp phát, xperm là quyền truy cập bổ sung cho các trang mới.
 {
   if (newsz <= oldsz)
-    return oldsz;
+    return oldsz;// kiểm tra xem kích thước mới có nhỏ hơn hoặc bằng kích thước cũ không. Nếu đúng, trả về kích thước cũ mà không cần cấp phát thêm bộ nhớ.
 
-  uint64 start = PGROUNDUP(oldsz);
-  acquiresleep(&vm_lock);
+  uint64 start = PGROUNDUP(oldsz);// làm tròn kích thước cũ lên đến bội số của kích thước trang (PGSIZE) để đảm bảo rằng các trang mới được cấp phát bắt đầu từ địa chỉ hợp lệ.
+  acquiresleep(&vm_lock);// khóa sleep được sử dụng để đảm bảo rằng việc cấp phát bộ nhớ không bị gián đoạn bởi các tiến trình khác. Điều này giúp tránh các vấn đề về đồng bộ hóa khi nhiều tiến trình có thể truy cập vào cùng một bảng trang.
+  // nếu không có khóa sleep, các tiến trình khác có thể thay đổi bảng trang trong khi tiến trình hiện tại đang cấp phát bộ nhớ, dẫn đến lỗi truy cập bộ nhớ hoặc mất dữ liệu.
   for (uint64 a = start; a < newsz; a += PGSIZE) {
     pte_t *pte = walk(pagetable, a, 1, 1);
     void *mem = pte ? alloc_user_frame(pagetable, a, 0) : 0;
     if (!mem) {
-      uvmunmap(pagetable, start, (a - start) / PGSIZE, 1);
-      releasesleep(&vm_lock);
+      uvmunmap(pagetable, start, (a - start) / PGSIZE, 1);// nếu không thể cấp phát bộ nhớ cho một trang, giải phóng tất cả các trang đã cấp phát trước đó trong phạm vi từ start đến a. Điều này đảm bảo rằng không có bộ nhớ bị rò rỉ và tiến trình không giữ lại các trang không sử dụng.
+      releasesleep(&vm_lock);// giải phóng khóa sleep để cho phép các tiến trình khác truy cập vào bảng trang. Điều này giúp tránh tình trạng deadlock và đảm bảo rằng các tiến trình khác có thể tiếp tục thực hiện các hoạt động liên quan đến bộ nhớ.
       return 0;
     }
     memset(mem, 0, PGSIZE);
-    map_user_page(pagetable, a, pte, (uint64)mem, PTE_R | PTE_U | xperm);
+    map_user_page(pagetable, a, pte, (uint64)mem, PTE_R | PTE_U | xperm);//hoạt động như mappages, chỉ khác là cho từng frame
   }
   releasesleep(&vm_lock);
-  return newsz;
+  return newsz;// trả về kích thước mới sau khi cấp phát thành công tất cả các trang cần thiết. Điều này cho phép tiến trình biết rằng bộ nhớ đã được cấp phát đầy đủ và có thể sử dụng nó.
 }
 
 uint64
@@ -510,24 +532,29 @@ user_pte(pagetable_t pagetable, uint64 sz, uint64 addr, int access, int fault)
 {
   if (addr >= MAXVA)
     return 0;
-  uint64 va = PGROUNDDOWN(addr);
-  pte_t *pte = walk(pagetable, va, 0, 0);
-  if (pte && (*pte & PTE_V))
+  uint64 va = PGROUNDDOWN(addr);//nghĩa là user đang truy cập vào địa chỉ ảo này
+  pte_t *pte = walk(pagetable, va, 0, 0);// tìm PTE tương ứng với địa chỉ ảo va trong bảng trang pagetable. Nếu không tìm thấy, trả về NULL và không tạo thêm bảng trang mới(alloc=0)
+  if (pte && (*pte & PTE_V))// kiểm tra xem PTE có hợp lệ (PTE_V) hay không. Nếu hợp lệ, kiểm tra quyền truy cập của trang bằng cách so sánh các cờ PTE_U (User) và quyền truy cập yêu cầu (access). Nếu cả hai đều đúng, trả về con trỏ pte; ngược lại trả về 0 (truy cập trái phép).
     return !fault && (*pte & (PTE_U | access)) == (PTE_U | access) ? pte : 0;
   if (addr >= sz)
     return 0;
-
-  if (pte && (*pte & PTE_SWAP)) {
-    int flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);
-    if ((flags & (PTE_U | access)) != (PTE_U | access))
+//• Cú pháp & ý nghĩa: Đây là toán tử ba ngôi (điều_kiện ? giá_trị_đúng : giá_trị_sai), 
+// chỉ chạy khi trang đã có sẵn trong RAM (PTE_V == 1):
+	// !fault: Kiểm tra cờ fault bằng 0 (nghĩa là hàm này đang được gọi để kiểm tra truy cập bình thường chứ không phải ép buộc xử lý page fault). Nếu fault != 0 mà trang lại đang hợp lệ (PTE_V == 1), trả về 0 (báo lỗi page fault bất thường / sai quyền).
+	//(*pte & (PTE_U | access)) == (PTE_U | access): Phép mặt nạ bit (bitmask) kiểm tra xem trong *pte có bật đồng thời cả cờ PTE_U (User — trang thuộc quyền người dùng, không phải của kernel) và cờ quyền access yêu cầu (ví dụ PTE_R, PTE_W, hoặc PTE_X) hay không.
+	//Kết quả: Nếu cả hai vế đều đúng, hàm trả về con trỏ pte hợp lệ; ngược lại trả về 0 (truy cập trái phép).
+  if (pte && (*pte & PTE_SWAP)) {// KIỂM TRA PTE có tồn tại không và có phải đang ở trang thái swap hay không
+    int flags = PTE_FLAGS(*pte) & (PTE_R | PTE_W | PTE_X | PTE_U);//cờ quyền truy cập của trang được lưu trong PTE_FLAGS(*pte) và chỉ giữ lại các cờ PTE_R, PTE_W, PTE_X và PTE_U. Các cờ này xác định quyền truy cập của trang khi nó được nạp lại từ swap.
+    if ((flags & (PTE_U | access)) != (PTE_U | access))//tức là kiểm tra quyền truy cập của trang khi nạp lại từ swap có phù hợp với quyền truy cập yêu cầu hay không. Nếu không phù hợp, trả về 0 (truy cập trái phép).
       return 0;
-    uint slot = PTE_SWAP_SLOT(*pte);
-    void *mem = alloc_user_frame(pagetable, va, 1);
+    uint slot = PTE_SWAP_SLOT(*pte);//lấy số slot trong swap từ PTE_SWAP_SLOT(*pte). Số slot này xác định vị trí của trang trong bộ nhớ swap, nơi dữ liệu của trang đã bị hoán đổi ra ngoài.
+    void *mem = alloc_user_frame(pagetable, va, 1);//xin thêm một khung trang vật lý mới để nạp lại trang từ swap. Hàm alloc_user_frame sẽ cấp phát một khung trang vật lý mới và trả về con trỏ đến vùng nhớ đó. Nếu không thể cấp phát, trả về NULL.
     if (!mem)
       return 0;
     swap_in(slot, mem);
-    map_user_page(pagetable, va, pte, (uint64)mem, flags);
+    map_user_page(pagetable, va, pte, (uint64)mem, flags);// ánh xạ lại trang vừa nạp từ swap vào bảng trang pagetable với địa chỉ ảo va, sử dụng khung trang vật lý mới mem và các cờ quyền truy cập flags. Điều này đảm bảo rằng tiến trình có thể truy cập vào trang vừa nạp lại từ swap.
     swap_free(slot);
+   //Cập nhật bộ đếm thống kê page fault do swap: một bộ đếm toàn cục (swap_record_page_fault()) và một bộ đếm riêng của tiến trình (p->swap_region_faults) nếu trang vừa nạp lại nằm trong vùng đang bị áp swap_limit_*.
     swap_record_page_fault();
     struct proc *p = myproc();
     if (pagetable == p->pagetable && va >= p->swap_limit_start &&
@@ -570,7 +597,10 @@ uvmpin(pagetable_t pagetable, uint64 sz, uint64 addr, int access)
   if (pte) {
     *pte |= PTE_A;
     pa = PTE2PA(*pte);
-    rmap_temporarily_pin(pa, pagetable, PGROUNDDOWN(addr));
+    struct rmap_entry *frame =
+        rmap_temporarily_pin(pa, pagetable, PGROUNDDOWN(addr));
+    if (swap_get_policy() == POLICY_LRU)
+      frame->last_used = ++lru_clock;
   }
   releasesleep(&vm_lock);
   return pa;

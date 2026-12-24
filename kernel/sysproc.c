@@ -42,14 +42,14 @@ sys_sbrk(void)
   uint64 addr;
   int t;
   int n;
-
-  argint(0, &n);
-  argint(1, &t);
-  addr = myproc()->sz;
+  //vì hàm xử lý là void nên ta cần truyền đối số.argint() là hàm lấy đối số từ user từ thanh ghi trapframe
+  argint(0, &n);// Lấy đối số đầu tiên của hệ thống gọi sbrk, là số byte mà tiến trình muốn tăng hoặc giảm bộ nhớ của nó. Giá trị này được lưu trong biến n.
+  argint(1, &t);// Lấy đối số thứ hai của hệ thống gọi sbrk, là kiểu cấp phát bộ nhớ. Giá trị này được lưu trong biến t. Nếu t là SBRK_EAGER, bộ nhớ sẽ được cấp phát ngay lập tức; nếu t là SBRK_LAZY, bộ nhớ sẽ được cấp phát khi cần thiết.
+  addr = myproc()->sz;//
 
   if (t == SBRK_EAGER || n < 0) {
     if (growproc(n) < 0) {
-      return -1;
+      return -1;//không xin được bộ nhớ, bị trả về -1
     }
   } else {
     // Lazily allocate memory for this process: increase its memory
@@ -61,7 +61,7 @@ sys_sbrk(void)
       return -1;
     myproc()->sz += n;
   }
-  return addr;
+  return addr;// trả về địa chỉ cũ, tức điểm bắt đầu của vùng bộ nhớ mới được cấp phát. Nếu cấp phát thất bại, trả về -1. Điều này nhằm cho phép tiến trình biết được địa chỉ bắt đầu của vùng bộ nhớ mới được cấp phát.
 }
 
 uint64
@@ -116,7 +116,7 @@ sys_swap_policy(void)
   int policy;
   argint(0, &policy);
 
-  if (policy != POLICY_FIFO && policy != POLICY_CLOCK)
+  if (policy != POLICY_FIFO && policy != POLICY_CLOCK && policy != POLICY_LRU)
     return -1;
 
   vm_swap_policy(policy);

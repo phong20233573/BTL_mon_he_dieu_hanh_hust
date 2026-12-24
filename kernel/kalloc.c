@@ -7,19 +7,19 @@
 #include "defs.h"
 
 // Leave pages available for kernel allocations that cannot wait for swap I/O.
-#define KERNEL_RESERVE 32
-
+#define KERNEL_RESERVE 32// Số lượng trang vật lý được giữ lại cho các cấp phát bộ nhớ của kernel, đảm bảo rằng kernel luôn có đủ bộ nhớ để hoạt động ngay cả khi hệ thống đang sử dụng swap.
+// đây cũng là giới hạn số lượng frame ram trong tiến trình, nhằm test nhanh cơ chế swap. Nếu tiến trình vượt quá giới hạn này, sẽ chọn một frame để swap ra ổ đĩa.
 extern char end[];
 
 struct run {
-  struct run *next;
+  struct run *next; //Đại diện cho một trang bộ nhớ vật lý (4KB) đang rảnh rỗi.
 };
 
 static struct {
-  struct spinlock lock;
-  struct run *freelist;
+  struct spinlock lock;//Khi hệ điều hành chạy đa nhân (ví dụ CPUS=3), nhiều CPU có thể gọi kalloc() hoặc kfree() cùng lúc; khóa này đảm bảo tại một thời điểm chỉ có 1 CPU được sửa đổi danh sách,
+  struct run *freelist;//Danh sách liên kết các trang rảnh rỗi. Mỗi nút trong danh sách là một struct run, chứa con trỏ đến trang rảnh rỗi tiếp theo.
   uint freepages;
-} kmem;
+} kmem; //Đại diện cho bộ nhớ vật lý được quản lý bởi bộ cấp phát trang vật lý. Nó bao gồm một khóa spinlock để đồng bộ hóa truy cập, một danh sách liên kết các trang rảnh rỗi và số lượng trang rảnh rỗi hiện tại.
 
 void
 kinit(void)

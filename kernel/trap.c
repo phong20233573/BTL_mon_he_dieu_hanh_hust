@@ -50,7 +50,7 @@ usertrap(void)
   struct proc *p = myproc();
 
   // save user program counter.
-  p->trapframe->epc = r_sepc();
+  p->trapframe->epc = r_sepc();// lưu giá trị của thanh ghi sepc (Supervisor Exception Program Counter) vào trường epc của trapframe của tiến trình hiện tại. Điều này giúp lưu lại địa chỉ lệnh tiếp theo mà tiến trình sẽ thực thi khi quay trở lại chế độ người dùng sau khi xử lý trap.
 
   if (r_scause() == 8) {
     // system call
@@ -69,7 +69,7 @@ usertrap(void)
     syscall();
   } else if ((which_dev = devintr()) != 0) {
     // ok
-  } else if (r_scause() == 15 || r_scause() == 13 || r_scause() == 12) {
+  } else if (r_scause() == 15 || r_scause() == 13 || r_scause() == 12) {// xử lý các ngoại lệ liên quan đến truy cập bộ nhớ (Page Fault). Các giá trị 15, 13 và 12 tương ứng với các loại lỗi truy cập bộ nhớ khác nhau (lỗi ghi, lỗi đọc và lỗi thực thi).
     uint64 va = r_stval();
     uint64 cause = r_scause();
     int access = cause == 15 ? PTE_W : (cause == 13 ? PTE_R : PTE_X);

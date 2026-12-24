@@ -5,6 +5,7 @@
 
 #define POLICY_FIFO  0
 #define POLICY_CLOCK 1
+#define POLICY_LRU   2
 
 struct swap_stat {
   int current_policy;

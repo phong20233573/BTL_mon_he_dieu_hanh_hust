@@ -4,7 +4,7 @@
 
 #define PGSIZE         4096
 #define WORDS_PER_PAGE (PGSIZE / sizeof(uint))
-#define PRESSURE_PAGES (132 * 1024 * 1024 / PGSIZE)
+#define PRESSURE_PAGES (132 * 1024 * 1024 / PGSIZE)// đây là số lượng trang cần thiết để tạo áp lực hoán đổi trong hệ thống. Nó được tính bằng cách chia tổng kích thước áp lực (132 MB) cho kích thước mỗi trang (PGSIZE). Kết quả là số lượng trang cần thiết để chiếm khoảng 132 MB bộ nhớ, buộc hệ thống phải hoán đổi các trang ra khỏi bộ nhớ vật lý để giải phóng không gian cho các tiến trình khác.
 
 static void
 check(char *name, int condition)
@@ -74,8 +74,13 @@ test_api(void)
   check("Clock and reset counters",
         clock.current_policy == POLICY_CLOCK && clock.page_faults == 0 &&
           clock.swap_out_count == 0 && clock.swap_in_count == 0);
+  check("set LRU policy", swap_policy(POLICY_LRU) == 0);
+  struct swap_stat lru = get_stats();
+  check("LRU and reset counters",
+        lru.current_policy == POLICY_LRU && lru.page_faults == 0 &&
+          lru.swap_out_count == 0 && lru.swap_in_count == 0);
   check("reject unsupported policies",
-        swap_policy(-1) == -1 && swap_policy(2) == -1 && swap_policy(99) == -1);
+        swap_policy(-1) == -1 && swap_policy(3) == -1 && swap_policy(99) == -1);
   check("reject invalid stats pointers",
         swap_stats(0) == -1 &&
           swap_stats((struct swap_stat *)0x80000000L) == -1 &&
@@ -97,10 +102,10 @@ test_api(void)
 static void
 test_memory(int pages, char *mode)
 {
-  int basic = strcmp(mode, "basic") == 0;
-  struct swap_stat before = get_stats();
-  char *base = allocate_and_fill(pages);
-  struct swap_stat filled = get_stats();
+  int basic = strcmp(mode, "basic") == 0;// biến basic được đặt thành 1 nếu chế độ kiểm tra là "basic", ngược lại sẽ là 0. Nó được sử dụng để xác định xem có nên thực hiện các kiểm tra bổ sung hay không trong quá trình kiểm tra bộ nhớ.
+  struct swap_stat before = get_stats();// lấy thông tin thống kê về swap trước khi thực hiện các thao tác kiểm tra bộ nhớ. Thông tin này được lưu trữ trong biến before để so sánh với thông tin sau khi thực hiện các thao tác kiểm tra, nhằm xác định xem có xảy ra swap-out hay swap-in trong quá trình kiểm tra hay không.
+  char *base = allocate_and_fill(pages);// cấp phát một vùng bộ nhớ có kích thước bằng số lượng trang được chỉ định (pages) và điền dữ liệu mẫu vào từng trang. Địa chỉ cơ sở của vùng bộ nhớ này được lưu trữ trong biến base để sử dụng trong các thao tác kiểm tra tiếp theo.
+  struct swap_stat filled = get_stats();// lấy thông tin thống kê về swap sau khi đã cấp phát và điền dữ liệu vào vùng bộ nhớ. Thông tin này được lưu trữ trong biến filled để so sánh với thông tin trước đó (before) nhằm xác định xem có xảy ra swap-out hay swap-in trong quá trình cấp phát và điền dữ liệu hay không.
 
   if (!basic) {
     check("swap-out occurred", filled.swap_out_count > before.swap_out_count);

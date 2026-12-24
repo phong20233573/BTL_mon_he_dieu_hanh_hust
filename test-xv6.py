@@ -271,6 +271,7 @@ def test_swap():
                          rf"^BELADY frames={frames} .* faults={faults}$")
     measure_swap("fifo", "scan")
     measure_swap("clock", "locality")
+    measure_swap("lru", "locality")
 
 
 def measure_swap(policy, workload):
@@ -295,7 +296,7 @@ def write_csv(path, rows):
 def summarize_swap(rows):
     summary = []
     for workload in ("scan", "locality"):
-        for policy in ("fifo", "clock"):
+        for policy in ("fifo", "clock", "lru"):
             group = [row for row in rows if row["policy"] == policy and row["workload"] == workload]
             rates = [100 * int(row["faults"]) / int(row["references"]) for row in group]
             row = {
@@ -316,7 +317,7 @@ def summarize_swap(rows):
 def test_swapbench():
     rows = [dict(measure_swap(policy, workload), run=sample)
             for sample in range(1, args.repeats + 1)
-            for workload in ("scan", "locality") for policy in ("fifo", "clock")]
+            for workload in ("scan", "locality") for policy in ("fifo", "clock", "lru")]
     if len({row["checksum"] for row in rows}) != 1:
         sys.exit("FAIL: the benchmark checksums differ")
     if args.csv:
