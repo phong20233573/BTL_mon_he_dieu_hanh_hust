@@ -536,7 +536,7 @@ user_pte(pagetable_t pagetable, uint64 sz, uint64 addr, int access, int fault)
   pte_t *pte = walk(pagetable, va, 0, 0);// tìm PTE tương ứng với địa chỉ ảo va trong bảng trang pagetable. Nếu không tìm thấy, trả về NULL và không tạo thêm bảng trang mới(alloc=0)
   if (pte && (*pte & PTE_V))// kiểm tra xem PTE có hợp lệ (PTE_V) hay không. Nếu hợp lệ, kiểm tra quyền truy cập của trang bằng cách so sánh các cờ PTE_U (User) và quyền truy cập yêu cầu (access). Nếu cả hai đều đúng, trả về con trỏ pte; ngược lại trả về 0 (truy cập trái phép).
     return !fault && (*pte & (PTE_U | access)) == (PTE_U | access) ? pte : 0;
-  if (addr >= sz)
+  if (addr >= sz)// kiểm tra xem địa chỉ ảo addr có nằm ngoài phạm vi bộ nhớ hiện tại của tiến trình (sz) hay không. Nếu addr >= sz, trả về 0 (truy cập trái phép).
     return 0;
 //• Cú pháp & ý nghĩa: Đây là toán tử ba ngôi (điều_kiện ? giá_trị_đúng : giá_trị_sai), 
 // chỉ chạy khi trang đã có sẵn trong RAM (PTE_V == 1):

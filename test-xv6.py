@@ -8,7 +8,7 @@
 # ./test-xv6.py crash  (runs the crash tests)
 # ./test-xv6.py log (runs the log crash test)
 # ./test-xv6.py swap (runs swap regression tests)
-# ./test-xv6.py swapbench --repeats 5 --csv docs/swap-results.csv (measures both policies)
+# ./test-xv6.py swapbench --repeats 5 --csv docs/swap-results.csv (all three policies)
 
 import argparse
 import csv
@@ -276,7 +276,9 @@ def test_swap():
 
 def measure_swap(policy, workload):
     expectation = rf"^SWAPBENCH {policy} {workload} 256(?: [0-9]+){{5}} [0-9A-F]{{16}}$"
-    line = run_swap_command(f"swapbench {policy} {workload}", expectation, timeout=180)
+    # Approximate LRU scans the resident list on every eviction.
+    timeout = 600 if policy == "lru" else 180
+    line = run_swap_command(f"swapbench {policy} {workload}", expectation, timeout=timeout)
     _, _, _, mib, refs, faults, swap_in, swap_out, used, checksum = line.split()
     return {
         "policy": policy, "workload": workload, "mib": int(mib),
